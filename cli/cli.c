@@ -17,7 +17,7 @@ void print_usage(void)
         "%s\n"
         "%s / %s\n"
         "\n"
-        "Usage: mhttp [options] URL\n"
+        "Usage: mhttp-cli [options] URL\n"
         "\n"
         "Options:\n"
         "  -X METHOD    HTTP method (GET, POST, PUT, DELETE, etc.)\n"

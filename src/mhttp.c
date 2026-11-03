@@ -58,6 +58,9 @@ void mhttp_request_init(mhttp_request *req, const char *url)
     req->connect_timeout_ms = 0;
     req->max_redirects = DEFAULT_MAX_REDIRECTS;
     req->max_body_size = DEFAULT_MAX_BODY;
+#ifdef MHTTP_WITH_ZLIB
+    req->accept_decompression = 1;
+#endif
 }
 
 void mhttp_response_free(mhttp_response *res)
