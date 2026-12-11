@@ -1,0 +1,5 @@
+#pragma once
+
+#define MHTTP_GIT_BRANCH "@GIT_BRANCH@"
+#define MHTTP_GIT_COMMIT "@GIT_COMMIT@"
+#define MHTTP_GIT_COMMIT_COUNT "@GIT_COMMIT_COUNT@"

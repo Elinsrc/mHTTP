@@ -31,6 +31,21 @@ if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET
     )
+
+    if(GIT_BRANCH STREQUAL "HEAD")
+        execute_process(
+            COMMAND ${GIT_EXECUTABLE} for-each-ref --points-at HEAD "--format=%(refname:lstrip=3)" refs/remotes/origin
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE refs
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        string(REPLACE "\n" ";" refs "${refs}")
+        list(REMOVE_ITEM refs HEAD)
+        if(refs)
+            list(GET refs 0 GIT_BRANCH)
+        endif()
+    endif()
 endif()
 
 message(STATUS "mHTTP r${GIT_COMMIT_COUNT}-${GIT_COMMIT} (${GIT_BRANCH})")

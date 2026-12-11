@@ -12,8 +12,8 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(MHTTP_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/version.h.in"
-    "${MHTTP_GENERATED_DIR}/version.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/mhttp_version.h.in"
+    "${MHTTP_GENERATED_DIR}/mhttp_version.h"
     @ONLY
 )
 

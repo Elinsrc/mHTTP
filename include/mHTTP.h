@@ -4,7 +4,7 @@
 #ifndef MHTTP_H
 #define MHTTP_H
 
-#include "version.h"
+#include "mhttp_version.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define MHTTP_VERSION "mHTTP r" GIT_COMMIT_COUNT "-" GIT_COMMIT " (" GIT_BRANCH ")"
+#define MHTTP_VERSION "mHTTP r" MHTTP_GIT_COMMIT_COUNT "-" MHTTP_GIT_COMMIT " (" MHTTP_GIT_BRANCH ")"
 
 typedef enum mhttp_error 
 {
