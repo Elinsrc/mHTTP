@@ -31,6 +31,42 @@ typedef int mh_sock;
 #define MH_INVALID_SOCK (-1)
 #endif
 
+// Mutexes and thread-local storage
+#ifdef _WIN32
+typedef SRWLOCK mh_mutex;
+#define MH_MUTEX_INIT SRWLOCK_INIT
+static inline void mh_mutex_init(mh_mutex *m)    { InitializeSRWLock(m); }
+static inline void mh_mutex_destroy(mh_mutex *m) { (void)m; }
+static inline void mh_mutex_lock(mh_mutex *m)    { AcquireSRWLockExclusive(m); }
+static inline void mh_mutex_unlock(mh_mutex *m)  { ReleaseSRWLockExclusive(m); }
+#ifdef _MSC_VER
+#define MH_THREAD_LOCAL __declspec(thread)
+#else
+#define MH_THREAD_LOCAL _Thread_local
+#endif
+#else
+#include <pthread.h>
+typedef pthread_mutex_t mh_mutex;
+#define MH_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+static inline void mh_mutex_init(mh_mutex *m)    
+{ 
+    pthread_mutex_init(m, NULL); 
+}
+static inline void mh_mutex_destroy(mh_mutex *m) 
+{ 
+    pthread_mutex_destroy(m); 
+}
+static inline void mh_mutex_lock(mh_mutex *m)    
+{ 
+    pthread_mutex_lock(m); 
+}
+static inline void mh_mutex_unlock(mh_mutex *m)  
+{
+    pthread_mutex_unlock(m); 
+}
+#define MH_THREAD_LOCAL _Thread_local
+#endif
+
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif

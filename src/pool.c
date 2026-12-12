@@ -12,6 +12,8 @@
 
 struct mhttp_session
 {
+    mh_mutex lock; // a session may be shared by several threads
+
     struct
     {
         mh_conn *c;
@@ -22,7 +24,12 @@ struct mhttp_session
 
 mhttp_session *mhttp_session_new(void)
 {
-    return calloc(1, sizeof(mhttp_session));
+    mhttp_session *s = calloc(1, sizeof *s);
+
+    if (s)
+        mh_mutex_init(&s->lock);
+
+    return s;
 }
 
 static void drop(mhttp_session *s, int i)
@@ -40,6 +47,7 @@ void mhttp_session_free(mhttp_session *s)
         if (s->slot[i].c)
             drop(s, i);
 
+    mh_mutex_destroy(&s->lock);
     free(s);
 }
 
@@ -47,6 +55,10 @@ mh_conn *mh_pool_take(mhttp_session *s, const char *key)
 {
     int64_t now = mh_now_ms();
     int best = -1;
+    mh_conn *taken = NULL;
+
+    // A connection is handed to exactly one request, so threads never share one
+    mh_mutex_lock(&s->lock);
 
     for (int i = 0; i < MH_POOL_SLOTS; i++)
     {
@@ -63,14 +75,14 @@ mh_conn *mh_pool_take(mhttp_session *s, const char *key)
             best = i;
     }
 
-    if (best < 0)
-        return NULL;
-
+    if (best >= 0)
     {
-        mh_conn *c = s->slot[best].c;
+        taken = s->slot[best].c;
         s->slot[best].c = NULL;
-        return c;
     }
+
+    mh_mutex_unlock(&s->lock);
+    return taken;
 }
 
 void mh_pool_put(mhttp_session *s, const char *key, mh_conn *c)
@@ -86,6 +98,8 @@ void mh_pool_put(mhttp_session *s, const char *key, mh_conn *c)
         mh_conn_free(c);
         return;
     }
+
+    mh_mutex_lock(&s->lock);
 
     for (int i = 0; i < MH_POOL_SLOTS; i++)
     {
@@ -109,4 +123,6 @@ void mh_pool_put(mhttp_session *s, const char *key, mh_conn *c)
     s->slot[free_slot].c = c;
     s->slot[free_slot].since = mh_now_ms();
     memcpy(s->slot[free_slot].key, key, strlen(key) + 1);
+
+    mh_mutex_unlock(&s->lock);
 }

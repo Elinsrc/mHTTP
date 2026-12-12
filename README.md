@@ -191,7 +191,7 @@ for (int i = 0; i < 10; i++)
 mhttp_session_free(session); // before mhttp_global_cleanup()
 ```
 
-A session keeps up to 8 idle connections for 30 seconds each. A connection that the server closed in the meantime is detected and replaced. If a kept connection breaks before the server answered with a single byte, the request is repeated once on a new connection, unless it is a POST or PATCH whose request was already sent. A session must not be used by several threads at once.
+A session keeps up to 8 idle connections for 30 seconds each. A connection that the server closed in the meantime is detected and replaced. If a kept connection breaks before the server answered with a single byte, the request is repeated once on a new connection, unless it is a POST or PATCH whose request was already sent. A session can be shared by several threads: each request takes a connection for itself, so no two threads ever use the same one.
 
 ### Timeouts
 
@@ -233,7 +233,38 @@ If no certificates are loaded, HTTPS requests fail with `MHTTP_ERR_NO_CA`. Verif
 
 ## Thread safety
 
-Separate requests may run in different threads after `mhttp_global_init()`, as long as they do not share a session. The global functions (`mhttp_global_init`, `mhttp_global_cleanup` and the CA loading functions) must not be called while requests are in progress.
+mHTTP can be used from any number of threads:
+
+- `mhttp_perform()` and `mhttp_get()` / `mhttp_post()` may run in parallel. Each call needs its own `mhttp_request` and `mhttp_response`.
+- One `mhttp_session` may be shared by all threads. Idle connections are kept in a pool, and a connection is handed to one request at a time.
+- `mhttp_global_init()` and `mhttp_global_cleanup()` are counted and may be called from several threads. Every successful init needs one cleanup, and the library is shut down by the last one.
+- CA certificates can be replaced while requests are running (`mhttp_set_ca_file()`, `mhttp_set_ca_pem()`, `mhttp_load_system_ca()`, `mhttp_ca_update()`). Requests that are already running keep the bundle they started with.
+
+Not allowed: calling `mhttp_global_cleanup()` (the last one) or `mhttp_session_free()` while a request that uses it is still running, and sharing one request or response between threads. `mhttp_tls_version()`, `mhttp_zlib_version()` and `mhttp_ca_system_source()` return a string that stays valid until the next call in the same thread. Callbacks (`on_data`, `on_progress`, `is_cancelled`) run in the thread that called `mhttp_perform()`.
+
+On Linux the library needs pthreads, which CMake links automatically. Mbed TLS is built with its threading support switched on (`src/mbedtls_config/`), using mHTTP's own mutexes, so this works on Windows as well. A project that adds mHTTP with `add_subdirectory` should not set its own `MBEDTLS_USER_CONFIG_FILE` for the bundled Mbed TLS.
+
+Example, worker threads sharing one session:
+
+```c
+static mhttp_session *g_session; // created once, before the threads start
+
+static void *worker(void *arg)
+{
+    mhttp_request req;
+    mhttp_response res;
+
+    mhttp_request_init(&req, arg);
+    req.session = g_session;
+    req.proxy_from_env = 1;
+
+    if (mhttp_perform(&req, &res) == MHTTP_OK)
+        handle(res.body, res.body_len);
+
+    mhttp_response_free(&res);
+    return NULL;
+}
+```
 
 ## License
 
