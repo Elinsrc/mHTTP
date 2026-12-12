@@ -11,6 +11,8 @@
 #include <mbedtls/build_info.h>
 #include <mbedtls/ssl.h>
 
+struct mh_ca;
+
 typedef struct 
 {
     mh_sock sock;
@@ -25,6 +27,7 @@ typedef struct
 
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config  conf;
+    struct mh_ca *ca; // CA bundle the TLS configuration points into
 
     uint8_t rbuf[16384];
     size_t rpos, rlen;

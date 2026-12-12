@@ -31,6 +31,15 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(external/mbedtls)
 
+# Requests may run in several threads, so Mbed TLS needs mutexes (see src/threading.c)
+foreach(mh_mbed_target mbedcrypto mbedx509 mbedtls)
+    if(TARGET ${mh_mbed_target})
+        target_compile_definitions(${mh_mbed_target} PUBLIC
+            "MBEDTLS_USER_CONFIG_FILE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/mbedtls_config/mhttp_mbedtls_config.h\"")
+    endif()
+endforeach()
+target_include_directories(mbedcrypto PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/mbedtls_config")
+
 add_library(mhttp
     src/platform.c
     src/util.c
@@ -39,6 +48,7 @@ add_library(mhttp
     src/tls.c
     src/ca.c
     src/http.c
+    src/threading.c
     src/pool.c
     src/proxy.c
     src/mhttp.c
@@ -56,6 +66,9 @@ target_link_libraries(mhttp PRIVATE mbedtls mbedx509 mbedcrypto)
 
 if(WIN32)
     target_link_libraries(mhttp PRIVATE ws2_32 crypt32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(mhttp PRIVATE Threads::Threads)
 endif()
 
 if(MHTTP_WITH_ZLIB)

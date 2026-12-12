@@ -18,89 +18,150 @@
 #define CA_URL "https://curl.se/ca/cacert.pem"
 #define CA_DOWNLOAD_LIMIT (8u * 1024u * 1024u)
 
-static mbedtls_x509_crt *g_ca = NULL;
+struct mh_ca
+{
+    mbedtls_x509_crt crt;
+    int refs;
+    int count;
+    char source[256];
+};
+
+// One lock guards the pointer to the active bundle and the reference counts
+static mh_mutex g_lock = MH_MUTEX_INIT;
+static struct mh_ca *g_ca = NULL;
 static int g_ca_inited = 0;
-static int g_ca_ready = 0;
-static char g_ca_system_source[256] = "";
 
-static mbedtls_x509_crt *crt_new(void)
+static struct mh_ca *ca_new(void)
 {
-    mbedtls_x509_crt *c = malloc(sizeof *c);
+    struct mh_ca *ca = calloc(1, sizeof *ca);
 
-    if (c)
-        mbedtls_x509_crt_init(c);
-
-    return c;
-}
-
-static void crt_delete(mbedtls_x509_crt *c)
-{
-    if (c)
+    if (ca)
     {
-        mbedtls_x509_crt_free(c);
-        free(c);
+        mbedtls_x509_crt_init(&ca->crt);
+        ca->refs = 1;
     }
+    return ca;
 }
 
-static int crt_has_certs(const mbedtls_x509_crt *c)
+// A bundle nobody else has seen yet
+static void ca_discard(struct mh_ca *ca)
 {
-    return c != NULL && c->raw.p != NULL;
+    mbedtls_x509_crt_free(&ca->crt);
+    free(ca);
 }
 
-// Replaces the active CA chain with an already parsed one. Takes ownership of fresh
-static void ca_install(mbedtls_x509_crt *fresh)
+void mh_ca_release(struct mh_ca *ca)
 {
-    crt_delete(g_ca);
+    int last;
+
+    if (!ca)
+        return;
+
+    mh_mutex_lock(&g_lock);
+    last = --ca->refs == 0;
+    mh_mutex_unlock(&g_lock);
+
+    if (last)
+        ca_discard(ca);
+}
+
+struct mh_ca *mh_ca_acquire(void)
+{
+    struct mh_ca *ca;
+
+    mh_mutex_lock(&g_lock);
+    ca = g_ca;
+    if (ca)
+        ca->refs++;
+    mh_mutex_unlock(&g_lock);
+
+    return ca;
+}
+
+mbedtls_x509_crt *mh_ca_crt(struct mh_ca *ca)
+{
+    return &ca->crt;
+}
+
+static int ca_is_inited(void)
+{
+    int r;
+
+    mh_mutex_lock(&g_lock);
+    r = g_ca_inited;
+    mh_mutex_unlock(&g_lock);
+    return r;
+}
+
+// Makes a parsed bundle the active one. Takes ownership of fresh. Requests that already use the old bundle keep it until they finish
+static void ca_install(struct mh_ca *fresh, const char *source)
+{
+    struct mh_ca *old;
+
+    fresh->count = 0;
+    for (const mbedtls_x509_crt *c = &fresh->crt; c != NULL && c->raw.p != NULL; c = c->next)
+        fresh->count++;
+
+    snprintf(fresh->source, sizeof fresh->source, "%s", source ? source : "");
+
+    mh_mutex_lock(&g_lock);
+    old = g_ca;
     g_ca = fresh;
-    g_ca_ready = 1;
-    g_ca_system_source[0] = 0;
+    mh_mutex_unlock(&g_lock);
+
+    mh_ca_release(old);
 }
 
 int mh_ca_init(void)
 {
-    crt_delete(g_ca);
-    g_ca = crt_new();
-
-    if (!g_ca)
-        return -1;
-
-    g_ca_ready = 0;
+    mh_mutex_lock(&g_lock);
     g_ca_inited = 1;
-    g_ca_system_source[0] = 0;
+    mh_mutex_unlock(&g_lock);
     return 0;
 }
 
 void mh_ca_free(void)
 {
-    crt_delete(g_ca);
-    g_ca = NULL;
-    g_ca_ready = 0;
-    g_ca_inited = 0;
-    g_ca_system_source[0] = 0;
-}
+    struct mh_ca *old;
 
-mbedtls_x509_crt *mh_ca_chain(void)
-{
-    return g_ca;
+    mh_mutex_lock(&g_lock);
+    old = g_ca;
+    g_ca = NULL;
+    g_ca_inited = 0;
+    mh_mutex_unlock(&g_lock);
+
+    mh_ca_release(old);
 }
 
 int mhttp_ca_ready(void)
 {
-    return g_ca_ready;
+    int r;
+
+    mh_mutex_lock(&g_lock);
+    r = g_ca != NULL;
+    mh_mutex_unlock(&g_lock);
+    return r;
 }
 
+// Valid until the next call in the same thread
 const char *mhttp_ca_system_source(void)
 {
-    return g_ca_system_source;
+    static MH_THREAD_LOCAL char copy[256];
+
+    mh_mutex_lock(&g_lock);
+    snprintf(copy, sizeof copy, "%s", g_ca ? g_ca->source : "");
+    mh_mutex_unlock(&g_lock);
+
+    return copy;
 }
 
-mhttp_error mhttp_set_ca_pem(const void *pem, size_t len)
+static mhttp_error set_ca_pem(const void *pem, size_t len, const char *source)
 {
-    mbedtls_x509_crt *fresh;
+    struct mh_ca *fresh;
     char *tmp;
     int ret;
 
-    if (!g_ca_inited)
+    if (!ca_is_inited())
         return MHTTP_ERR_INIT;
 
     if (!pem || len == 0)
@@ -113,25 +174,30 @@ mhttp_error mhttp_set_ca_pem(const void *pem, size_t len)
     memcpy(tmp, pem, len);
     tmp[len] = 0;
 
-    fresh = crt_new();
+    fresh = ca_new();
     if (!fresh)
     {
         free(tmp);
         return MHTTP_ERR_NOMEM;
     }
 
-    ret = mbedtls_x509_crt_parse(fresh, (const unsigned char *)tmp, len + 1);
+    ret = mbedtls_x509_crt_parse(&fresh->crt, (const unsigned char *)tmp, len + 1);
     free(tmp);
 
-    // The old chain stays active if the new bundle is unusable
-    if (ret < 0 || !crt_has_certs(fresh))
+    // The old bundle stays active if the new one is unusable
+    if (ret < 0 || fresh->crt.raw.p == NULL)
     {
-        crt_delete(fresh);
+        ca_discard(fresh);
         return MHTTP_ERR_NO_CA;
     }
 
-    ca_install(fresh);
+    ca_install(fresh, source);
     return MHTTP_OK;
+}
+
+mhttp_error mhttp_set_ca_pem(const void *pem, size_t len)
+{
+    return set_ca_pem(pem, len, NULL);
 }
 
 static char *read_file(const char *path, size_t *size)
@@ -174,7 +240,7 @@ static char *read_file(const char *path, size_t *size)
     return buf;
 }
 
-mhttp_error mhttp_set_ca_file(const char *path)
+static mhttp_error set_ca_file(const char *path, const char *source)
 {
     size_t size = 0;
     char *buf = read_file(path, &size);
@@ -183,10 +249,15 @@ mhttp_error mhttp_set_ca_file(const char *path)
     if (!buf)
         return MHTTP_ERR_IO;
 
-    e = mhttp_set_ca_pem(buf, size);
+    e = set_ca_pem(buf, size, source);
     free(buf);
 
     return e;
+}
+
+mhttp_error mhttp_set_ca_file(const char *path)
+{
+    return set_ca_file(path, NULL);
 }
 
 #if defined(_WIN32)
@@ -195,13 +266,14 @@ static mhttp_error load_system(void)
 {
     HCERTSTORE store = CertOpenSystemStoreA(0, "ROOT");
     PCCERT_CONTEXT cert = NULL;
-    mbedtls_x509_crt *fresh;
+    struct mh_ca *fresh;
+    char source[96];
     int count = 0;
 
     if (!store)
         return MHTTP_ERR_NO_CA;
 
-    fresh = crt_new();
+    fresh = ca_new();
     if (!fresh)
     {
         CertCloseStore(store, 0);
@@ -211,7 +283,7 @@ static mhttp_error load_system(void)
     while ((cert = CertEnumCertificatesInStore(store, cert)) != NULL)
     {
         if ((cert->dwCertEncodingType & X509_ASN_ENCODING) &&
-            mbedtls_x509_crt_parse_der(fresh, cert->pbCertEncoded, cert->cbCertEncoded) == 0)
+            mbedtls_x509_crt_parse_der(&fresh->crt, cert->pbCertEncoded, cert->cbCertEncoded) == 0)
         {
             count++;
         }
@@ -220,12 +292,12 @@ static mhttp_error load_system(void)
 
     if (count == 0)
     {
-        crt_delete(fresh);
+        ca_discard(fresh);
         return MHTTP_ERR_NO_CA;
     }
 
-    ca_install(fresh);
-    snprintf(g_ca_system_source, sizeof g_ca_system_source, "Windows ROOT certificate store (%d certs)", count);
+    snprintf(source, sizeof source, "Windows ROOT certificate store (%d certs)", count);
+    ca_install(fresh, source);
     return MHTTP_OK;
 }
 
@@ -242,18 +314,17 @@ static mhttp_error load_system(void)
 
     for (int i = 0; dirs[i]; i++)
     {
-        mbedtls_x509_crt *fresh = crt_new();
+        struct mh_ca *fresh = ca_new();
 
         if (!fresh)
             return MHTTP_ERR_NOMEM;
 
-        if (mbedtls_x509_crt_parse_path(fresh, dirs[i]) >= 0 && crt_has_certs(fresh))
+        if (mbedtls_x509_crt_parse_path(&fresh->crt, dirs[i]) >= 0 && fresh->crt.raw.p != NULL)
         {
-            ca_install(fresh);
-            snprintf(g_ca_system_source, sizeof g_ca_system_source, "%s", dirs[i]);
+            ca_install(fresh, dirs[i]);
             return MHTTP_OK;
         }
-        crt_delete(fresh);
+        ca_discard(fresh);
     }
     return MHTTP_ERR_NO_CA;
 }
@@ -273,11 +344,8 @@ static mhttp_error load_system(void)
 
     for (int i = 0; files[i]; i++)
     {
-        if (mhttp_set_ca_file(files[i]) == MHTTP_OK)
-        {
-            snprintf(g_ca_system_source, sizeof g_ca_system_source, "%s", files[i]);
+        if (set_ca_file(files[i], files[i]) == MHTTP_OK)
             return MHTTP_OK;
-        }
     }
     return MHTTP_ERR_NO_CA;
 }
@@ -286,18 +354,10 @@ static mhttp_error load_system(void)
 
 mhttp_error mhttp_load_system_ca(void)
 {
-    mhttp_error e;
-
-    if (!g_ca_inited)
+    if (!ca_is_inited())
         return MHTTP_ERR_INIT;
 
-    g_ca_system_source[0] = 0;
-    e = load_system();
-
-    if (e != MHTTP_OK)
-        g_ca_system_source[0] = 0;
-
-    return e;
+    return load_system();
 }
 
 static void mkdirs_for_file(const char *path)
@@ -351,7 +411,7 @@ static int save_atomically(const char *path, const uint8_t *data, size_t len)
     }
     return 1;
 #else
-    /* rename() atomically replaces an existing file on POSIX */
+    // rename() atomically replaces an existing file on POSIX
     if (rename(tmp, path) != 0)
     {
         remove(tmp);
@@ -368,7 +428,7 @@ static int download_bundle(const char *path)
     int saved = 0;
 
     // Never fetch trust anchors over an unverified connection: a MITM could hand us its own root certificate
-    if (!g_ca_ready)
+    if (!mhttp_ca_ready())
         return 0;
 
     mhttp_request_init(&rq, CA_URL);
@@ -398,17 +458,17 @@ mhttp_error mhttp_ca_update(const char *path, int max_age_sec)
     int have  = (stat(path, &st) == 0 && st.st_size > 0);
     int fresh = have && difftime(time(NULL), st.st_mtime) < (double)max_age_sec;
 
-    if (!g_ca_inited)
+    if (!ca_is_inited())
         return MHTTP_ERR_INIT;
 
     // A fresh bundle is used as is. An outdated one is still good enough to verify the connection that downloads its replacement
-    if (have && (fresh || !g_ca_ready))
+    if (have && (fresh || !mhttp_ca_ready()))
         mhttp_set_ca_file(path);
 
     if (!fresh && download_bundle(path))
         mhttp_set_ca_file(path);
 
-    return g_ca_ready ? MHTTP_OK : MHTTP_ERR_NO_CA;
+    return mhttp_ca_ready() ? MHTTP_OK : MHTTP_ERR_NO_CA;
 }
 
 const char *mhttp_ca_download_url(void)
@@ -418,14 +478,11 @@ const char *mhttp_ca_download_url(void)
 
 int mhttp_ca_cert_count(void)
 {
-    int n = 0;
-    const mbedtls_x509_crt *c = g_ca;
+    int n;
 
-    if (!g_ca_ready)
-        return 0;
-
-    for (; c != NULL; c = c->next)
-        n++;
+    mh_mutex_lock(&g_lock);
+    n = g_ca ? g_ca->count : 0;
+    mh_mutex_unlock(&g_lock);
 
     return n;
 }

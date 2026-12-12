@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #define MH_LOCATION_MAX 2048
-#define MH_DEFAULT_USER_AGENT "mHTTP/" MHTTP_VERSION
+#define MH_DEFAULT_USER_AGENT "mHTTP/r" MHTTP_GIT_COMMIT_COUNT "-" MHTTP_GIT_COMMIT" (" MHTTP_GIT_BRANCH ")"
 
 typedef struct
 {

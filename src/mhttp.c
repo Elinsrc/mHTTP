@@ -6,6 +6,7 @@
 #include "http.h"
 #include "platform.h"
 #include "proxy.h"
+#include "threading.h"
 #include "url.h"
 #include "util.h"
 
@@ -13,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <mbedtls/ecp.h>
+#include <mbedtls/ssl_ciphersuites.h>
 #include <psa/crypto.h>
 
 #ifdef MHTTP_WITH_ZLIB
@@ -23,19 +26,25 @@
 #define DEFAULT_MAX_REDIRECTS 5
 #define DEFAULT_MAX_BODY (64u * 1024u * 1024u)
 
-static int g_initialized = 0;
+// Init and cleanup are counted: every successful mhttp_global_init() needs one mhttp_global_cleanup(), and the library is torn down by the last one. Both may be called from any thread
+static mh_mutex g_init_lock = MH_MUTEX_INIT;
+static int g_init_count = 0;
 
-mhttp_error mhttp_global_init(void)
+static mhttp_error global_setup(void)
 {
-    if (g_initialized)
-        return MHTTP_OK;
+    // Mbed TLS needs its mutexes before any other call
+    mh_threading_init();
 
     if (mh_net_init() != 0)
+    {
+        mh_threading_free();
         return MHTTP_ERR_INIT;
+    }
 
     if (psa_crypto_init() != PSA_SUCCESS)
     {
         mh_net_cleanup();
+        mh_threading_free();
         return MHTTP_ERR_TLS;
     }
 
@@ -43,21 +52,60 @@ mhttp_error mhttp_global_init(void)
     {
         mbedtls_psa_crypto_free();
         mh_net_cleanup();
+        mh_threading_free();
         return MHTTP_ERR_NOMEM;
     }
 
-    g_initialized = 1;
+    // Mbed TLS fills these tables the first time somebody asks for them, without locking. Ask once now, while no other thread can be inside the library
+    (void)mbedtls_ssl_list_ciphersuites();
+    (void)mbedtls_ecp_grp_id_list();
+    (void)mbedtls_ecp_curve_list();
+
     return MHTTP_OK;
 }
-void mhttp_global_cleanup(void)
-{
-    if (!g_initialized)
-        return;
 
+static void global_teardown(void)
+{
     mh_ca_free();
     mbedtls_psa_crypto_free();
     mh_net_cleanup();
-    g_initialized = 0;
+    mh_threading_free();
+}
+
+mhttp_error mhttp_global_init(void)
+{
+    mhttp_error e = MHTTP_OK;
+
+    mh_mutex_lock(&g_init_lock);
+
+    if (g_init_count == 0)
+        e = global_setup();
+
+    if (e == MHTTP_OK)
+        g_init_count++;
+
+    mh_mutex_unlock(&g_init_lock);
+    return e;
+}
+
+void mhttp_global_cleanup(void)
+{
+    mh_mutex_lock(&g_init_lock);
+
+    if (g_init_count > 0 && --g_init_count == 0)
+        global_teardown();
+
+    mh_mutex_unlock(&g_init_lock);
+}
+
+static int is_initialized(void)
+{
+    int r;
+
+    mh_mutex_lock(&g_init_lock);
+    r = g_init_count > 0;
+    mh_mutex_unlock(&g_init_lock);
+    return r;
 }
 
 void mhttp_request_init(mhttp_request *req, const char *url)
@@ -374,7 +422,7 @@ mhttp_error mhttp_perform(const mhttp_request *req, mhttp_response *res)
     if (!req || !req->url)
         return mh_fail(res, MHTTP_ERR_PARAM, "no url");
 
-    if (!g_initialized)
+    if (!is_initialized())
         return mh_fail(res, MHTTP_ERR_PARAM, "mhttp_global_init() was not called");
 
     {
@@ -498,7 +546,7 @@ const char *mhttp_strerror(mhttp_error code)
 const char *mhttp_zlib_version(void)
 {
 #ifdef MHTTP_WITH_ZLIB
-    static char buf[64];
+    static MH_THREAD_LOCAL char buf[64];
     snprintf(buf, sizeof buf, "zlib/%s", zlibVersion());
     return buf;
 #else

@@ -77,10 +77,12 @@ static mhttp_error configure(mh_conn *c, const mh_url *u)
     } 
     else 
     {
-        if (!mhttp_ca_ready())
-            return mh_fail(c->res, MHTTP_ERR_NO_CA, "no CA certificates loaded; set mhttp_request.insecure = 1 to skip verification at your own risk");
+        // The connection holds the bundle until it is closed, even if another thread loads a different one in the meantime
+        c->ca = mh_ca_acquire();
+        if (!c->ca)
+            return mh_fail(c->res, MHTTP_ERR_NO_CA, "no CA certificates loaded; set mhttp_request.insecure = 1 (or --insecure in the CLI) to skip verification at your own risk");
         mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-        mbedtls_ssl_conf_ca_chain(&c->conf, mh_ca_chain(), NULL);
+        mbedtls_ssl_conf_ca_chain(&c->conf, mh_ca_crt(c->ca), NULL);
     }
 
     ret = mbedtls_ssl_setup(&c->ssl, &c->conf);
@@ -145,12 +147,14 @@ void mh_tls_close(mh_conn *c)
         mbedtls_ssl_close_notify(&c->ssl);
     mbedtls_ssl_free(&c->ssl);
     mbedtls_ssl_config_free(&c->conf);
+    mh_ca_release(c->ca);
+    c->ca = NULL;
     c->tls_init = c->tls_on = 0;
 }
 
 const char *mhttp_tls_version(void)
 {
-    static char buf[32];
+    static MH_THREAD_LOCAL char buf[32];
     mbedtls_version_get_string_full(buf);
     return buf;
 }
