@@ -5,6 +5,7 @@
 #include "ca.h"
 #include "http.h"
 #include "platform.h"
+#include "proxy.h"
 #include "url.h"
 #include "util.h"
 
@@ -33,9 +34,17 @@ mhttp_error mhttp_global_init(void)
         return MHTTP_ERR_INIT;
 
     if (psa_crypto_init() != PSA_SUCCESS)
+    {
+        mh_net_cleanup();
         return MHTTP_ERR_TLS;
+    }
 
-    mh_ca_init();
+    if (mh_ca_init() != 0)
+    {
+        mbedtls_psa_crypto_free();
+        mh_net_cleanup();
+        return MHTTP_ERR_NOMEM;
+    }
 
     g_initialized = 1;
     return MHTTP_OK;
@@ -46,6 +55,7 @@ void mhttp_global_cleanup(void)
         return;
 
     mh_ca_free();
+    mbedtls_psa_crypto_free();
     mh_net_cleanup();
     g_initialized = 0;
 }
@@ -69,7 +79,19 @@ void mhttp_response_free(mhttp_response *res)
         return;
     free(res->body);
     free(res->headers);
+    free(res->effective_url);
     memset(res, 0, sizeof *res);
+}
+
+static char *url_string(const mh_url *u)
+{
+    size_t n = strlen(u->hostport) + strlen(u->path) + 16;
+    char *s = malloc(n);
+
+    if (s)
+        snprintf(s, n, "%s://%s%s", u->https ? "https" : "http", u->hostport, u->path);
+
+    return s;
 }
 
 static void origin_key(const mh_url *u, char *out, size_t size)
@@ -97,13 +119,91 @@ static mhttp_error finalize(mhttp_response *res)
     return res->code;
 }
 
+// RFC 9110 token: letters, digits and !#$%&'*+-.^_`|~
+static int is_token_char(unsigned char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c && strchr("!#$%&'*+-.^_`|~", c) != NULL);
+}
+
+static int valid_method(const char *m)
+{
+    if (!*m)
+        return 0;
+    for (; *m; m++)
+        if (!is_token_char((unsigned char)*m))
+            return 0;
+    return 1;
+}
+
+// "Name: value" without control characters, so a header can never smuggle in extra headers or a second request
+static int valid_header(const char *h)
+{
+    const char *colon = strchr(h, ':');
+
+    if (!colon || colon == h)
+        return 0;
+
+    for (const char *q = h; q < colon; q++)
+        if (!is_token_char((unsigned char)*q))
+            return 0;
+
+    for (const char *q = colon + 1; *q; q++)
+        if (((unsigned char)*q < 0x20 && *q != '\t') || *q == 0x7f)
+            return 0;
+
+    return 1;
+}
+
+static mhttp_error validate_request(const mhttp_request *req, mhttp_response *res)
+{
+    if (req->method && !valid_method(req->method))
+        return mh_fail(res, MHTTP_ERR_PARAM, "invalid HTTP method");
+
+    for (size_t i = 0; req->headers && req->headers[i]; i++)
+        if (!valid_header(req->headers[i]))
+            return mh_fail(res, MHTTP_ERR_PARAM, "invalid header: %s", req->headers[i]);
+
+    return MHTTP_OK;
+}
+
+static int is_sensitive_header(const char *h)
+{
+    return mh_header_value(h, "Authorization") != NULL || mh_header_value(h, "Proxy-Authorization") != NULL || mh_header_value(h, "Cookie") != NULL;
+}
+
+// Copy of the header list without credentials, used after a redirect to another origin. Other headers (Range, Content-Type, ...) are kept
+static const char **strip_sensitive_headers(const char *const *headers)
+{
+    const char **out;
+    size_t n = 0, k = 0;
+
+    while (headers[n])
+        n++;
+
+    out = malloc((n + 1) * sizeof *out);
+    if (!out)
+        return NULL;
+
+    for (size_t i = 0; i < n; i++)
+        if (!is_sensitive_header(headers[i]))
+            out[k++] = headers[i];
+
+    out[k] = NULL;
+    return out;
+}
+
 static mhttp_error perform_url(const mhttp_request *req, const char *start_url, mhttp_response *res)
 {
     mhttp_error e = MHTTP_OK;
     mh_message msg;
     char location[MH_LOCATION_MAX];
     char first_origin[320] = "";
+    char first_userinfo[sizeof(((mh_url *)0)->userinfo)] = "";
+    const char **safe_headers = NULL;
+    int crossed_origin = 0;
+    char *eff = NULL;
     char *url;
+    int64_t total_deadline;
     int connect_timeout_ms;
     int stall_timeout_ms;
     int max_redirects;
@@ -115,13 +215,13 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
     msg.body = req->body;
     msg.body_len = req->body_len;
 
-    connect_timeout_ms = req->connect_timeout_ms > 0
-        ? req->connect_timeout_ms
-        : (req->timeout_ms > 0 ? req->timeout_ms : DEFAULT_TIMEOUT_MS);
+    connect_timeout_ms = req->connect_timeout_ms > 0 ? req->connect_timeout_ms : (req->timeout_ms > 0 ? req->timeout_ms : DEFAULT_TIMEOUT_MS);
 
     stall_timeout_ms = req->timeout_ms;
 
     max_redirects = req->max_redirects > 0 ? req->max_redirects : DEFAULT_MAX_REDIRECTS;
+
+    total_deadline = req->total_timeout_ms > 0 ? mh_now_ms() + req->total_timeout_ms : INT64_MAX;
 
     url = mh_strdup(start_url);
     if (!url)
@@ -129,23 +229,65 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
 
     for (int hop = 0;; hop++)
     {
-        mh_url u;
+        mh_url u, proxy_u;
+        mh_route route;
         char origin[320];
         char *next;
         int64_t connect_deadline;
+        int was_https, use_proxy = 0;
+
+        if (hop > 0 && mh_now_ms() >= total_deadline)
+        {
+            e = mh_fail(res, MHTTP_ERR_TIMEOUT, "request timed out");
+            break;
+        }
 
         if ((e = mh_url_parse(url, &u, res)))
             break;
 
+        free(eff);
+        eff = url_string(&u);
+
         origin_key(&u, origin, sizeof origin);
         if (!first_origin[0])
+        {
             memcpy(first_origin, origin, sizeof first_origin);
-        else if (strcmp(first_origin, origin) != 0)
-            msg.headers = NULL;
+            memcpy(first_userinfo, u.userinfo, sizeof first_userinfo);
+        }
+        else if (!crossed_origin && strcmp(first_origin, origin) != 0)
+        {
+            crossed_origin = 1;
+            if (req->headers)
+            {
+                safe_headers = strip_sensitive_headers(req->headers);
+                if (!safe_headers)
+                {
+                    mh_url_free(&u);
+                    e = mh_fail(res, MHTTP_ERR_NOMEM, "out of memory");
+                    break;
+                }
+                msg.headers = safe_headers;
+            }
+        }
 
         connect_deadline = mh_now_ms() + connect_timeout_ms;
 
-        e = mh_http_exchange(req, &msg, &u, connect_deadline, stall_timeout_ms, res, location);
+        e = mh_proxy_select(req, &u, &proxy_u, &use_proxy, res);
+        if (e)
+        {
+            mh_url_free(&u);
+            break;
+        }
+
+        // Credentials of the URL itself win, otherwise those of the first URL are kept for the same origin only
+        route.proxy = use_proxy ? &proxy_u : NULL;
+        route.origin_auth = u.userinfo[0] ? u.userinfo : (crossed_origin ? NULL : first_userinfo);
+        route.total_deadline = total_deadline;
+        route.session = req->session;
+
+        e = mh_http_exchange(req, &msg, &u, &route, connect_deadline, stall_timeout_ms, res, location);
+        mh_url_free(&proxy_u);
+
         if (e || !location[0])
         {
             mh_url_free(&u);
@@ -160,10 +302,17 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
         }
 
         next = mh_url_resolve(&u, location);
+        was_https = u.https;
         mh_url_free(&u);
         if (!next)
         {
             e = mh_fail(res, MHTTP_ERR_NOMEM, "out of memory");
+            break;
+        }
+        if (was_https && mh_ci_ncmp(next, "http://", 7) == 0)
+        {
+            free(next);
+            e = mh_fail(res, MHTTP_ERR_PROTOCOL, "refusing redirect from https to http");
             break;
         }
         free(url);
@@ -177,6 +326,8 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
         }
     }
     free(url);
+    free(safe_headers);
+    res->effective_url = eff;
 
     if (e)
     {
@@ -194,26 +345,22 @@ static int has_scheme(const char *url)
     return sep && sep < url + strcspn(url, "/?#");
 }
 
+/* A URL without a scheme is always treated as https. Falling back to plain
+   http when the connection fails would let anyone who blocks port 443 force
+   the request, headers and body to travel unencrypted */
 static mhttp_error perform_guess_scheme(const mhttp_request *req, mhttp_response *res)
 {
-    static const char *const schemes[] = { "https://", "http://" };
-    mhttp_error e = MHTTP_ERR_PARAM;
+    static const char prefix[] = "https://";
+    size_t len = sizeof prefix + strlen(req->url);
+    char *full = malloc(len);
+    mhttp_error e;
 
-    for (size_t i = 0; i < 2; i++) {
-        size_t len = strlen(schemes[i]) + strlen(req->url) + 1;
-        char *full = malloc(len);
+    if (!full)
+        return mh_fail(res, MHTTP_ERR_NOMEM, "out of memory");
 
-        if (!full)
-            return mh_fail(res, MHTTP_ERR_NOMEM, "out of memory");
-        snprintf(full, len, "%s%s", schemes[i], req->url);
-
-        mhttp_response_free(res);
-        e = perform_url(req, full, res);
-        free(full);
-
-        if (e != MHTTP_ERR_CONNECT)
-            break;
-    }
+    snprintf(full, len, "%s%s", prefix, req->url);
+    e = perform_url(req, full, res);
+    free(full);
     return e;
 }
 
@@ -229,6 +376,12 @@ mhttp_error mhttp_perform(const mhttp_request *req, mhttp_response *res)
 
     if (!g_initialized)
         return mh_fail(res, MHTTP_ERR_PARAM, "mhttp_global_init() was not called");
+
+    {
+        mhttp_error ve = validate_request(req, res);
+        if (ve != MHTTP_OK)
+            return ve;
+    }
 
     if (has_scheme(req->url))
         return perform_url(req, req->url, res);

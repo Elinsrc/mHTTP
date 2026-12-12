@@ -12,6 +12,7 @@ typedef struct
     int port;
     char host[256];
     char hostport[300];
+    char userinfo[256]; // decoded "user:password" from the URL, "" if none
     char *path;
 } mh_url;
 

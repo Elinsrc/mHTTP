@@ -1,0 +1,240 @@
+# mHTTP
+
+A small, dependency-free HTTP/1.1 client library in C11 with HTTPS support, plus a curl-like command line tool.
+
+TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) and gzip/deflate decompression by [zlib](https://github.com/madler/zlib). Both are included as git submodules and built statically, so no system libraries are required.
+
+## Features
+
+- HTTP and HTTPS (TLS 1.2 / 1.3, certificate verification)
+- `Content-Length`, chunked and read-until-close response bodies
+- Transparent gzip/deflate decompression
+- Redirects (301, 302, 303, 307, 308) with a configurable limit
+- Connect timeout, idle/stall timeout, a total timeout for the whole request and cancellation
+- Keep-alive: sessions reuse connections (including TLS) between requests
+- HTTP proxies, `CONNECT` tunnels for HTTPS, `http_proxy` / `https_proxy` / `no_proxy`
+- Basic authentication from `user:password@host` in the URL
+- Streaming responses through a callback, with progress reporting
+- System CA store on Linux, Android and Windows, or a custom CA bundle
+- Linux and Windows
+
+## Building
+
+```sh
+git clone --recursive https://github.com/Elinsrc/mHTTP
+cd mHTTP
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+If you already cloned without `--recursive`, run `git submodule update --init --recursive`.
+
+Mbed TLS generates some of its sources at build time, which requires Python 3 with `jinja2` and `jsonschema`:
+
+```sh
+python -m pip install jinja2 jsonschema
+```
+
+CMake options:
+
+| Option            | Default | Description                              |
+|-------------------|---------|------------------------------------------|
+| `MHTTP_WITH_ZLIB` | `ON`    | Enable gzip/deflate response decompression |
+| `MHTTP_BUILD_CLI` | `ON`    | Build the `mhttp-cli` command line tool  |
+
+## Command line tool
+
+```
+Usage: mhttp-cli [options] URL
+
+Options:
+  -X METHOD       HTTP method (GET, POST, PUT, DELETE, etc.)
+  -H "N: V"       Extra HTTP header (can be repeated)
+  -d DATA         Request body data (sets default method to POST)
+  -o FILE         Write response body to FILE
+  -O              Save to a file using the remote file name (from
+                  Content-Disposition or the URL path); cannot be
+                  combined with -o or -C
+  -C              Resume/continue a partially downloaded FILE (requires -o)
+  --stdout        Never auto-save, always print the body to stdout
+  -L              Follow HTTP redirects
+  -k, --insecure  Do not verify TLS certificates (at your own risk)
+  -i              Include HTTP response headers in output
+  -s              Do not show the download progress bar
+  --cacert FILE   Path to CA bundle file
+  -m SEC          Idle/stall timeout in seconds (0 = no limit, default: 30)
+  --max-time SEC  Limit for the whole transfer in seconds (0 = no limit)
+  -x, --proxy URL HTTP proxy, e.g. http://user:pass@host:3128 ("" = no proxy);
+                  http_proxy, https_proxy and no_proxy are used by default
+```
+
+If the URL is a direct link to a file and stdout is a terminal, the file is saved automatically (like `-O`). Use `--stdout` to print it instead. Press Ctrl+C to interrupt a download; the partial file is kept and can be resumed with `-C`.
+
+Examples:
+
+```sh
+# Print a page
+mhttp-cli https://example.com
+
+# Download a file, following redirects
+mhttp-cli -L -O https://example.com/archive.zip
+
+# Resume an interrupted download
+mhttp-cli -L -C -o archive.zip https://example.com/archive.zip
+
+# Through a proxy, with a limit of 60 seconds for the whole download
+mhttp-cli -x http://proxy.example:3128 --max-time 60 -L -O https://example.com/archive.zip
+
+# POST JSON
+mhttp-cli -H "Content-Type: application/json" -d '{"name":"test"}' https://example.com/api
+```
+
+## Library usage
+
+Add mHTTP to your CMake project:
+
+```cmake
+add_subdirectory(mHTTP)
+target_link_libraries(your_app PRIVATE mhttp)
+```
+
+### Simple GET
+
+```c
+#include <mHTTP.h>
+#include <stdio.h>
+
+int main(void)
+{
+    mhttp_response res;
+
+    if (mhttp_global_init() != MHTTP_OK)
+        return 1;
+
+    mhttp_load_system_ca();
+
+    if (mhttp_get("https://example.com", 10000, &res) == MHTTP_OK)
+        printf("%d\n%.*s\n", res.status, (int)res.body_len, (const char *)res.body);
+    else
+        fprintf(stderr, "error: %s\n", res.error);
+
+    mhttp_response_free(&res);
+    mhttp_global_cleanup();
+    return 0;
+}
+```
+
+### Full request
+
+```c
+mhttp_request req;
+mhttp_response res;
+const char *headers[] = { "Accept: application/json", NULL };
+
+mhttp_request_init(&req, "https://example.com/api");
+req.method = "PUT";
+req.headers = headers;
+req.body = "{\"x\":1}";
+req.body_len = 7;
+req.follow_redirects = 1;
+req.timeout_ms = 15000;
+
+mhttp_error e = mhttp_perform(&req, &res);
+/* ... */
+mhttp_response_free(&res);
+```
+
+`res.effective_url` holds the URL of the last request after redirects.
+
+`mhttp_request_init` sets sensible defaults: 10 s timeout, up to 5 redirects (redirects are disabled until `follow_redirects` is set), 64 MiB response size limit, and decompression enabled.
+
+### Streaming to a file
+
+```c
+static size_t write_cb(const void *data, size_t len, void *user)
+{
+    return fwrite(data, 1, len, (FILE *)user);
+}
+
+static int progress_cb(int64_t now, int64_t total, void *user)
+{
+    (void)user;
+    fprintf(stderr, "\r%lld / %lld", (long long)now, (long long)total);
+    return 0; // return non-zero to abort
+}
+
+FILE *f = fopen("out.bin", "wb");
+mhttp_request_init(&req, "https://example.com/big.bin");
+req.on_data = write_cb;
+req.on_data_user = f;
+req.on_progress = progress_cb;
+req.max_body_size = 0; // no limit when streaming
+```
+
+When `on_data` is set, the body is passed to the callback and not stored in `res.body`. Returning fewer bytes than `len` aborts the transfer.
+
+### Keep-alive
+
+By default every request opens its own connection. Create a session and requests to the same server reuse one connection instead, which saves the TCP and TLS handshakes:
+
+```c
+mhttp_session *session = mhttp_session_new();
+
+for (int i = 0; i < 10; i++)
+{
+    mhttp_request_init(&req, "https://example.com/api");
+    req.session = session;
+    mhttp_perform(&req, &res);
+    mhttp_response_free(&res);
+}
+
+mhttp_session_free(session); // before mhttp_global_cleanup()
+```
+
+A session keeps up to 8 idle connections for 30 seconds each. A connection that the server closed in the meantime is detected and replaced. If a kept connection breaks before the server answered with a single byte, the request is repeated once on a new connection, unless it is a POST or PATCH whose request was already sent. A session must not be used by several threads at once.
+
+### Timeouts
+
+`timeout_ms` limits how long the connection may stay idle while connecting, sending or receiving. A server that sends one byte every few seconds never trips it, so set `total_timeout_ms` to limit the whole request, including redirects and the body. DNS lookups are not covered by either.
+
+### Proxies
+
+```c
+req.proxy = "http://user:password@proxy.example:3128";
+```
+
+`http://` requests are sent to the proxy in absolute form, `https://` requests go through a `CONNECT` tunnel and are still verified against the real server certificate. `req.proxy = ""` never uses a proxy. With `req.proxy_from_env = 1` and `req.proxy == NULL`, the `http_proxy`, `https_proxy` (or `all_proxy`) and `no_proxy` environment variables are used. `http_proxy` is only read in lower case, because `HTTP_PROXY` can be set by web servers from a client header. An explicit `req.proxy` is not subject to `no_proxy`. Proxies reached over `https://` and SOCKS proxies are not supported, and there is never a silent fallback to a direct connection.
+
+### Errors
+
+`mhttp_perform` returns `MHTTP_OK` only for 2xx responses. Other statuses return `MHTTP_ERR_HTTP`, with `res.status` and the body still available. Network and protocol failures return a specific code, and `res.error` holds a human-readable message. `mhttp_strerror()` converts a code to a string.
+
+Always call `mhttp_response_free()`, even after an error.
+
+## Redirects and security
+
+- A URL without a scheme is always treated as `https://`. There is no silent fallback to plain `http://`.
+- A redirect from `https://` to `http://` is refused (`MHTTP_ERR_PROTOCOL`).
+- When a redirect leads to another origin (scheme, host or port), the `Authorization`, `Proxy-Authorization` and `Cookie` headers are dropped. Other headers such as `Range` and `Content-Type` are kept.
+- Relative `Location` values are resolved per RFC 3986, including `?query`, `./`, `../` and fragments. Spaces and non-ASCII bytes in a URL path are percent-encoded.
+- `user:password@host` in a URL is sent as Basic authentication to that origin only, and dropped when a redirect leaves it.
+- Control characters in the host, the method or a header (for example CR/LF) are rejected, so they cannot be used to inject headers or requests.
+
+## TLS certificates
+
+HTTPS requests verify the server certificate by default. Load trusted CA certificates once after `mhttp_global_init()`:
+
+- `mhttp_load_system_ca()` uses the system store (Linux bundle files, Android `cacerts`, Windows `ROOT` store)
+- `mhttp_set_ca_file(path)` or `mhttp_set_ca_pem(data, len)` loads a custom bundle
+
+`mhttp_ca_update(path, max_age_sec)` keeps a cached bundle in `path` and refreshes it from `https://curl.se/ca/cacert.pem` when it is older than `max_age_sec`. The download itself is always verified: it needs a CA bundle that is already loaded (system store or an older cached file), and mHTTP never fetches trust anchors over an unverified connection.
+
+If no certificates are loaded, HTTPS requests fail with `MHTTP_ERR_NO_CA`. Verification can be disabled with `req.insecure = 1` (or `--insecure` in the CLI) **at your own risk**: the connection can then be intercepted or modified by anyone on the network.
+
+## Thread safety
+
+Separate requests may run in different threads after `mhttp_global_init()`, as long as they do not share a session. The global functions (`mhttp_global_init`, `mhttp_global_cleanup` and the CA loading functions) must not be called while requests are in progress.
+
+## License
+
+BSD 3-Clause. See [LICENSE](LICENSE).

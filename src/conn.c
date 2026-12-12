@@ -11,7 +11,7 @@
 
 #define WAIT_SLICE_MS 100
 
-mh_conn *mh_conn_new(const mhttp_request *req, mhttp_response *res, int64_t deadline)
+mh_conn *mh_conn_new(const mhttp_request *req, mhttp_response *res, int64_t deadline, int64_t hard_deadline)
 {
     mh_conn *c = calloc(1, sizeof *c);
     if (!c)
@@ -21,7 +21,29 @@ mh_conn *mh_conn_new(const mhttp_request *req, mhttp_response *res, int64_t dead
     c->req = req;
     c->res = res;
     c->deadline = deadline;
+    c->hard_deadline = hard_deadline;
     return c;
+}
+
+void mh_conn_bind(mh_conn *c, const mhttp_request *req, mhttp_response *res, int64_t hard_deadline)
+{
+    c->req = req;
+    c->res = res;
+    c->hard_deadline = hard_deadline;
+    c->deadline = hard_deadline;
+    c->rx_bytes = 0;
+}
+
+int mh_conn_is_stale(mh_conn *c)
+{
+    if (c->sock == MH_INVALID_SOCK || c->reof || c->rpos < c->rlen)
+        return 1;
+
+    if (c->tls_on && mbedtls_ssl_get_bytes_avail(&c->ssl) > 0)
+        return 1;
+
+    // An idle connection has nothing to say. If it is readable, the peer closed it (or sent something we do not expect)
+    return mh_sock_wait(c->sock, 0, 0) != 0;
 }
 
 void mh_conn_set_deadline(mh_conn *c, int64_t deadline)
@@ -51,6 +73,9 @@ mhttp_error mh_conn_wait(mh_conn *c, int for_write, int64_t deadline)
 
         if (mh_is_cancelled(c->req))
             return MHTTP_ERR_CANCELLED;
+
+        if (c->hard_deadline < deadline)
+            deadline = c->hard_deadline;
 
         left = deadline - mh_now_ms();
         if (left <= 0)
@@ -286,6 +311,7 @@ static mhttp_error fill(mh_conn *c)
 
     c->rpos = 0;
     c->rlen = got;
+    c->rx_bytes += got;
     if (!got)
         c->reof = 1;
 

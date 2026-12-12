@@ -132,3 +132,38 @@ void mh_sb_free(mh_strbuf *b)
     b->p = NULL;
     b->len = b->cap = 0;
 }
+
+
+void mh_base64(const void *src, size_t n, char *out)
+{
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const uint8_t *p = src;
+    size_t i = 0;
+
+    for (; i + 2 < n; i += 3)
+    {
+        uint32_t v = (uint32_t)p[i] << 16 | (uint32_t)p[i + 1] << 8 | p[i + 2];
+        *out++ = tbl[v >> 18];
+        *out++ = tbl[(v >> 12) & 63];
+        *out++ = tbl[(v >> 6) & 63];
+        *out++ = tbl[v & 63];
+    }
+
+    if (n - i == 1)
+    {
+        uint32_t v = (uint32_t)p[i] << 16;
+        *out++ = tbl[v >> 18];
+        *out++ = tbl[(v >> 12) & 63];
+        *out++ = '=';
+        *out++ = '=';
+    }
+    else if (n - i == 2)
+    {
+        uint32_t v = (uint32_t)p[i] << 16 | (uint32_t)p[i + 1] << 8;
+        *out++ = tbl[v >> 18];
+        *out++ = tbl[(v >> 12) & 63];
+        *out++ = tbl[(v >> 6) & 63];
+        *out++ = '=';
+    }
+    *out = 0;
+}

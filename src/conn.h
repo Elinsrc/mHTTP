@@ -20,6 +20,8 @@ typedef struct
     const mhttp_request *req;
     mhttp_response *res;
     int64_t deadline;
+    int64_t hard_deadline; // total request deadline, never exceeded by any wait
+    uint64_t rx_bytes; // bytes received since the connection was bound to a request
 
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config  conf;
@@ -29,8 +31,14 @@ typedef struct
     int reof;
 } mh_conn;
 
-mh_conn *mh_conn_new(const mhttp_request *req, mhttp_response *res, int64_t deadline);
+mh_conn *mh_conn_new(const mhttp_request *req, mhttp_response *res, int64_t deadline, int64_t hard_deadline);
 void mh_conn_free(mh_conn *c);
+
+// Attaches a pooled connection to a new request
+void mh_conn_bind(mh_conn *c, const mhttp_request *req, mhttp_response *res, int64_t hard_deadline);
+
+// 1 if the server closed an idle connection or sent unexpected data, so it must not be reused
+int mh_conn_is_stale(mh_conn *c);
 
 mhttp_error mh_conn_connect(mh_conn *c, const mh_url *u, int64_t deadline);
 mhttp_error mh_conn_wait(mh_conn *c, int for_write, int64_t deadline);

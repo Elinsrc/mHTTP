@@ -41,7 +41,7 @@ jobs:
           sudo apt install cmake build-essential gcc-multilib g++-multilib ninja-build
 
       - name: Build on Linux
-        if: startsWith(matrix.os, 'ubuntu') && matrix.cc == 'gcc'
+        if: startsWith(matrix.os, 'ubuntu')
         run: |
           cmake -DCMAKE_BUILD_TYPE=Release -B build -S .
           cmake --build build --target mhttp-cli

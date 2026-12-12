@@ -78,7 +78,7 @@ static mhttp_error configure(mh_conn *c, const mh_url *u)
     else 
     {
         if (!mhttp_ca_ready())
-            return mh_fail(c->res, MHTTP_ERR_NO_CA, "no CA certificates loaded (set insecure=1 to skip verification)");
+            return mh_fail(c->res, MHTTP_ERR_NO_CA, "no CA certificates loaded; set mhttp_request.insecure = 1 to skip verification at your own risk");
         mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
         mbedtls_ssl_conf_ca_chain(&c->conf, mh_ca_chain(), NULL);
     }

@@ -12,6 +12,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+// ftell() returns long, which is only 32 bits on Windows
+static int64_t file_size64(const char *path)
+{
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(path, &st) != 0)
+        return -1;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return -1;
+#endif
+    return (int64_t)st.st_size;
+}
 
 static int run(const cli_options *user_opts)
 {
@@ -92,15 +108,9 @@ static int run(const cli_options *user_opts)
 
             if (opts->resume)
             {
-                FILE *probe = fopen(opts->out_file, "rb");
-                if (probe)
-                {
-                    fseek(probe, 0, SEEK_END);
-                    long sz = ftell(probe);
-                    fclose(probe);
-                    if (sz > 0)
-                        tc.resume_offset = (int64_t)sz;
-                }
+                int64_t sz = file_size64(opts->out_file);
+                if (sz > 0)
+                    tc.resume_offset = sz;
             }
 
             tc.f = fopen(opts->out_file, tc.resume_offset > 0 ? "ab" : "wb");
@@ -274,9 +284,12 @@ int main(int argc, char **argv)
     term_init();
     install_signal_handlers();
 
-    if (parse_args(argc, argv, &opts) != 0)
+    int pa = parse_args(argc, argv, &opts);
+    if (pa != 0)
     {
-        print_usage();
+        // -2: the error was already reported, no need for the full usage text
+        if (pa != -2)
+            print_usage();
         return 2;
     }
 
@@ -288,6 +301,7 @@ int main(int argc, char **argv)
 
     exit_code = run(&opts);
 
+    cli_cleanup();
     mhttp_global_cleanup();
     return exit_code;
 }

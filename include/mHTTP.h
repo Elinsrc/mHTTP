@@ -17,26 +17,29 @@ extern "C" {
 
 typedef enum mhttp_error 
 {
-    MHTTP_OK = 0,
-    MHTTP_ERR_PARAM,
-    MHTTP_ERR_URL,
-    MHTTP_ERR_NOMEM,
-    MHTTP_ERR_DNS,
-    MHTTP_ERR_CONNECT,
-    MHTTP_ERR_TLS,
-    MHTTP_ERR_NO_CA,
-    MHTTP_ERR_SEND,
-    MHTTP_ERR_RECV,
-    MHTTP_ERR_TIMEOUT,
-    MHTTP_ERR_CANCELLED,
-    MHTTP_ERR_PROTOCOL,
-    MHTTP_ERR_TOO_BIG,
-    MHTTP_ERR_TOO_MANY_REDIRECTS,
-    MHTTP_ERR_WRITE_CB,
-    MHTTP_ERR_HTTP,
-    MHTTP_ERR_INIT,
-    MHTTP_ERR_IO
+   MHTTP_OK = 0,
+   MHTTP_ERR_PARAM,
+   MHTTP_ERR_URL,
+   MHTTP_ERR_NOMEM,
+   MHTTP_ERR_DNS,
+   MHTTP_ERR_CONNECT,
+   MHTTP_ERR_TLS,
+   MHTTP_ERR_NO_CA,
+   MHTTP_ERR_SEND,
+   MHTTP_ERR_RECV,
+   MHTTP_ERR_TIMEOUT,
+   MHTTP_ERR_CANCELLED,
+   MHTTP_ERR_PROTOCOL,
+   MHTTP_ERR_TOO_BIG,
+   MHTTP_ERR_TOO_MANY_REDIRECTS,
+   MHTTP_ERR_WRITE_CB,
+   MHTTP_ERR_HTTP,
+   MHTTP_ERR_INIT,
+   MHTTP_ERR_IO
 } mhttp_error;
+
+// Pool of idle keep-alive connections, see mhttp_session_new()
+typedef struct mhttp_session mhttp_session;
 
 typedef size_t (*mhttp_write_fn)(const void *data, size_t len, void *user);
 typedef int (*mhttp_progress_fn)(int64_t now, int64_t total, void *user);
@@ -44,39 +47,58 @@ typedef int (*mhttp_cancel_fn)(void *user);
 
 typedef struct mhttp_request 
 {
-    const char *url;
-    const char *method;
-    const char *const *headers;
-    const void *body;
-    size_t body_len;
-    const char *user_agent;
+   const char *url;
+   const char *method;
+   const char *const *headers;
+   const void *body;
+   size_t body_len;
+   const char *user_agent;
 
-    int timeout_ms;
-    int connect_timeout_ms;
+   int timeout_ms;
+   int connect_timeout_ms;
 
-    int follow_redirects;
-    int max_redirects;
-    int insecure;
-    int accept_decompression;
-    size_t max_body_size;
+   int follow_redirects;
+   int max_redirects;
+   int insecure;
+   int accept_decompression;
+   size_t max_body_size;
 
-    mhttp_write_fn on_data;
-    void *on_data_user;
-    mhttp_progress_fn on_progress;
-    void *on_progress_user;
-    mhttp_cancel_fn is_cancelled;
-    void *is_cancelled_user;
+   mhttp_write_fn on_data;
+   void *on_data_user;
+   mhttp_progress_fn on_progress;
+   void *on_progress_user;
+   mhttp_cancel_fn is_cancelled;
+   void *is_cancelled_user;
+
+   /* Limit for the whole request in milliseconds: connect, TLS, redirects and
+      the body together (0 = no limit). timeout_ms above only limits the time
+      the connection may stay idle. DNS lookups are not covered */
+   int total_timeout_ms;
+
+   // Reuse connections between requests. NULL = a new connection per request
+   mhttp_session *session;
+
+   /* Proxy as "http://[user:pass@]host[:port]". "" = never use a proxy.
+      NULL = no proxy, unless proxy_from_env is set */
+   const char *proxy;
+
+   /* With proxy == NULL, use the http_proxy / https_proxy / all_proxy and
+      no_proxy environment variables */
+   int proxy_from_env;
 } mhttp_request;
 
 typedef struct mhttp_response 
 {
-    int ok;
-    int status;
-    mhttp_error code;
-    char error[256];
-    char *headers;
-    uint8_t *body;
-    size_t body_len;
+   int ok;
+   int status;
+   mhttp_error code;
+   char error[256];
+   char *headers;
+   uint8_t *body;
+   size_t body_len;
+
+   // URL of the last request after following redirects (freed by mhttp_response_free)
+   char *effective_url;
 } mhttp_response;
 
 mhttp_error mhttp_global_init(void);
@@ -93,6 +115,13 @@ mhttp_error mhttp_perform(const mhttp_request *req, mhttp_response *res);
 mhttp_error mhttp_get(const char *url, int timeout_ms, mhttp_response *res);
 mhttp_error mhttp_post(const char *url, const char *content_type, const void *body, size_t len, int timeout_ms, mhttp_response *res);
 void mhttp_response_free(mhttp_response *res);
+
+/* Keep-alive. Create a session, set it in mhttp_request.session and requests to
+   the same server reuse one connection instead of connecting every time.
+   A session must not be used by several threads at once. Free every session
+   before mhttp_global_cleanup() */
+mhttp_session *mhttp_session_new(void);
+void mhttp_session_free(mhttp_session *session);
 
 int mhttp_response_header(const mhttp_response *res, const char *name, char *out, size_t outsz);
 

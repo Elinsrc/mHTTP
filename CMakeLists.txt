@@ -39,6 +39,8 @@ add_library(mhttp
     src/tls.c
     src/ca.c
     src/http.c
+    src/pool.c
+    src/proxy.c
     src/mhttp.c
 )
 

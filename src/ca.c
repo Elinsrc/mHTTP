@@ -18,14 +18,52 @@
 #define CA_URL "https://curl.se/ca/cacert.pem"
 #define CA_DOWNLOAD_LIMIT (8u * 1024u * 1024u)
 
-static mbedtls_x509_crt g_ca;
+static mbedtls_x509_crt *g_ca = NULL;
 static int g_ca_inited = 0;
 static int g_ca_ready = 0;
 static char g_ca_system_source[256] = "";
 
+static mbedtls_x509_crt *crt_new(void)
+{
+    mbedtls_x509_crt *c = malloc(sizeof *c);
+
+    if (c)
+        mbedtls_x509_crt_init(c);
+
+    return c;
+}
+
+static void crt_delete(mbedtls_x509_crt *c)
+{
+    if (c)
+    {
+        mbedtls_x509_crt_free(c);
+        free(c);
+    }
+}
+
+static int crt_has_certs(const mbedtls_x509_crt *c)
+{
+    return c != NULL && c->raw.p != NULL;
+}
+
+// Replaces the active CA chain with an already parsed one. Takes ownership of fresh
+static void ca_install(mbedtls_x509_crt *fresh)
+{
+    crt_delete(g_ca);
+    g_ca = fresh;
+    g_ca_ready = 1;
+    g_ca_system_source[0] = 0;
+}
+
 int mh_ca_init(void)
 {
-    mbedtls_x509_crt_init(&g_ca);
+    crt_delete(g_ca);
+    g_ca = crt_new();
+
+    if (!g_ca)
+        return -1;
+
     g_ca_ready = 0;
     g_ca_inited = 1;
     g_ca_system_source[0] = 0;
@@ -34,7 +72,8 @@ int mh_ca_init(void)
 
 void mh_ca_free(void)
 {
-    mbedtls_x509_crt_free(&g_ca);
+    crt_delete(g_ca);
+    g_ca = NULL;
     g_ca_ready = 0;
     g_ca_inited = 0;
     g_ca_system_source[0] = 0;
@@ -42,7 +81,7 @@ void mh_ca_free(void)
 
 mbedtls_x509_crt *mh_ca_chain(void)
 {
-    return &g_ca;
+    return g_ca;
 }
 
 int mhttp_ca_ready(void)
@@ -55,18 +94,17 @@ const char *mhttp_ca_system_source(void)
     return g_ca_system_source;
 }
 
-static int has_certs(void)
-{
-    return g_ca.raw.p != NULL;
-}
-
 mhttp_error mhttp_set_ca_pem(const void *pem, size_t len)
 {
+    mbedtls_x509_crt *fresh;
     char *tmp;
     int ret;
 
     if (!g_ca_inited)
         return MHTTP_ERR_INIT;
+
+    if (!pem || len == 0)
+        return MHTTP_ERR_PARAM;
 
     tmp = malloc(len + 1);
     if (!tmp)
@@ -75,15 +113,25 @@ mhttp_error mhttp_set_ca_pem(const void *pem, size_t len)
     memcpy(tmp, pem, len);
     tmp[len] = 0;
 
-    mbedtls_x509_crt_free(&g_ca);
-    mbedtls_x509_crt_init(&g_ca);
-    ret = mbedtls_x509_crt_parse(&g_ca, (const unsigned char *)tmp, len + 1);
+    fresh = crt_new();
+    if (!fresh)
+    {
+        free(tmp);
+        return MHTTP_ERR_NOMEM;
+    }
+
+    ret = mbedtls_x509_crt_parse(fresh, (const unsigned char *)tmp, len + 1);
     free(tmp);
 
-    g_ca_ready = (ret >= 0 && has_certs());
-    g_ca_system_source[0] = 0;
+    // The old chain stays active if the new bundle is unusable
+    if (ret < 0 || !crt_has_certs(fresh))
+    {
+        crt_delete(fresh);
+        return MHTTP_ERR_NO_CA;
+    }
 
-    return g_ca_ready ? MHTTP_OK : MHTTP_ERR_NO_CA;
+    ca_install(fresh);
+    return MHTTP_OK;
 }
 
 static char *read_file(const char *path, size_t *size)
@@ -99,7 +147,8 @@ static char *read_file(const char *path, size_t *size)
     len = ftell(f);
     fseek(f, 0, SEEK_SET);
 
-    if (len <= 0)
+    // CA bundles are small; refuse anything absurd instead of mis-sizing it
+    if (len <= 0 || len > (long)CA_DOWNLOAD_LIMIT)
     {
         fclose(f);
         return NULL;
@@ -146,27 +195,38 @@ static mhttp_error load_system(void)
 {
     HCERTSTORE store = CertOpenSystemStoreA(0, "ROOT");
     PCCERT_CONTEXT cert = NULL;
+    mbedtls_x509_crt *fresh;
     int count = 0;
 
     if (!store)
         return MHTTP_ERR_NO_CA;
 
+    fresh = crt_new();
+    if (!fresh)
+    {
+        CertCloseStore(store, 0);
+        return MHTTP_ERR_NOMEM;
+    }
+
     while ((cert = CertEnumCertificatesInStore(store, cert)) != NULL)
     {
         if ((cert->dwCertEncodingType & X509_ASN_ENCODING) &&
-            mbedtls_x509_crt_parse_der(&g_ca, cert->pbCertEncoded, cert->cbCertEncoded) == 0)
+            mbedtls_x509_crt_parse_der(fresh, cert->pbCertEncoded, cert->cbCertEncoded) == 0)
         {
             count++;
         }
     }
     CertCloseStore(store, 0);
 
-    g_ca_ready = count > 0;
+    if (count == 0)
+    {
+        crt_delete(fresh);
+        return MHTTP_ERR_NO_CA;
+    }
 
-    if (g_ca_ready)
-        snprintf(g_ca_system_source, sizeof g_ca_system_source, "Windows ROOT certificate store (%d certs)", count);
-
-    return count > 0 ? MHTTP_OK : MHTTP_ERR_NO_CA;
+    ca_install(fresh);
+    snprintf(g_ca_system_source, sizeof g_ca_system_source, "Windows ROOT certificate store (%d certs)", count);
+    return MHTTP_OK;
 }
 
 #elif defined(__ANDROID__)
@@ -182,12 +242,18 @@ static mhttp_error load_system(void)
 
     for (int i = 0; dirs[i]; i++)
     {
-        if (mbedtls_x509_crt_parse_path(&g_ca, dirs[i]) >= 0 && has_certs())
+        mbedtls_x509_crt *fresh = crt_new();
+
+        if (!fresh)
+            return MHTTP_ERR_NOMEM;
+
+        if (mbedtls_x509_crt_parse_path(fresh, dirs[i]) >= 0 && crt_has_certs(fresh))
         {
-            g_ca_ready = 1;
+            ca_install(fresh);
             snprintf(g_ca_system_source, sizeof g_ca_system_source, "%s", dirs[i]);
             return MHTTP_OK;
         }
+        crt_delete(fresh);
     }
     return MHTTP_ERR_NO_CA;
 }
@@ -270,16 +336,29 @@ static int save_atomically(const char *path, const uint8_t *data, size_t len)
         return 0;
 
     written = fwrite(data, 1, len, f);
-    fclose(f);
 
-    if (written != len)
+    if (fclose(f) != 0 || written != len)
     {
         remove(tmp);
         return 0;
     }
 
-    remove(path);
-    return rename(tmp, path) == 0;
+#ifdef _WIN32
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
+    {
+        remove(tmp);
+        return 0;
+    }
+    return 1;
+#else
+    /* rename() atomically replaces an existing file on POSIX */
+    if (rename(tmp, path) != 0)
+    {
+        remove(tmp);
+        return 0;
+    }
+    return 1;
+#endif
 }
 
 static int download_bundle(const char *path)
@@ -288,12 +367,15 @@ static int download_bundle(const char *path)
     mhttp_response r;
     int saved = 0;
 
+    // Never fetch trust anchors over an unverified connection: a MITM could hand us its own root certificate
+    if (!g_ca_ready)
+        return 0;
+
     mhttp_request_init(&rq, CA_URL);
     rq.timeout_ms = 30000;
     rq.follow_redirects = 1;
     rq.max_body_size = CA_DOWNLOAD_LIMIT;
-
-    rq.insecure = !g_ca_ready;
+    rq.insecure = 0;
 
     if (mhttp_perform(&rq, &r) == MHTTP_OK && r.body_len > 0)
     {
@@ -315,20 +397,18 @@ mhttp_error mhttp_ca_update(const char *path, int max_age_sec)
     struct stat st;
     int have  = (stat(path, &st) == 0 && st.st_size > 0);
     int fresh = have && difftime(time(NULL), st.st_mtime) < (double)max_age_sec;
-    mhttp_error e;
+
+    if (!g_ca_inited)
+        return MHTTP_ERR_INIT;
+
+    // A fresh bundle is used as is. An outdated one is still good enough to verify the connection that downloads its replacement
+    if (have && (fresh || !g_ca_ready))
+        mhttp_set_ca_file(path);
 
     if (!fresh && download_bundle(path))
-        have = 1;
+        mhttp_set_ca_file(path);
 
-    if (!have)
-        return MHTTP_ERR_NO_CA;
-
-    e = mhttp_set_ca_file(path);
-
-    if (e == MHTTP_OK)
-        g_ca_system_source[0] = 0;
-
-    return e;
+    return g_ca_ready ? MHTTP_OK : MHTTP_ERR_NO_CA;
 }
 
 const char *mhttp_ca_download_url(void)
@@ -339,7 +419,7 @@ const char *mhttp_ca_download_url(void)
 int mhttp_ca_cert_count(void)
 {
     int n = 0;
-    const mbedtls_x509_crt *c = &g_ca;
+    const mbedtls_x509_crt *c = g_ca;
 
     if (!g_ca_ready)
         return 0;

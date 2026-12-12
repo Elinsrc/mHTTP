@@ -20,21 +20,24 @@ void print_usage(void)
         "Usage: mhttp-cli [options] URL\n"
         "\n"
         "Options:\n"
-        "  -X METHOD    HTTP method (GET, POST, PUT, DELETE, etc.)\n"
-        "  -H \"N: V\"    Extra HTTP header (can be repeated, max %d)\n"
-        "  -d DATA      Request body data (sets default method to POST)\n"
-        "  -o FILE      Write response body to FILE\n"
-        "  -O           Save to a file using the remote file name (from\n"
-        "               Content-Disposition or the URL path); cannot be\n"
-        "               combined with -o or -C\n"
-        "  -C           Resume/continue a partially downloaded FILE (requires -o)\n"
-        "  --stdout     Never auto-save, always print the body to stdout\n"
-        "  -L           Follow HTTP redirects\n"
-        "  -k           Insecure mode (do not verify SSL/TLS certificates)\n"
-        "  -i           Include HTTP response headers in output\n"
-        "  -s           Do not show the download progress bar\n"
-        "  --cacert F   Path to CA bundle file\n"
-        "  -m SEC       Idle/stall timeout in seconds (0 = no limit, default: 30)\n"
+        "  -X METHOD       HTTP method (GET, POST, PUT, DELETE, etc.)\n"
+        "  -H \"N: V\"       Extra HTTP header (can be repeated, max %d)\n"
+        "  -d DATA         Request body data (sets default method to POST)\n"
+        "  -o FILE         Write response body to FILE\n"
+        "  -O              Save to a file using the remote file name (from\n"
+        "                  Content-Disposition or the URL path); cannot be\n"
+        "                  combined with -o or -C\n"
+        "  -C              Resume/continue a partially downloaded FILE (requires -o)\n"
+        "  --stdout        Never auto-save, always print the body to stdout\n"
+        "  -L              Follow HTTP redirects\n"
+        "  -k, --insecure  Do not verify TLS certificates (at your own risk)\n"
+        "  -i              Include HTTP response headers in output\n"
+        "  -s              Do not show the download progress bar\n"
+        "  --cacert FILE   Path to CA bundle file\n"
+        "  -m SEC          Idle/stall timeout in seconds (0 = no limit, default: 30)\n"
+        "  --max-time SEC  Limit for the whole transfer in seconds (0 = no limit)\n"
+        "  -x, --proxy URL HTTP proxy, e.g. http://user:pass@host:3128 (\"\" = no proxy);\n"
+        "                  http_proxy, https_proxy and no_proxy are used by default\n"
         "\n"
         "If URL is a direct link to a file and stdout is a terminal, the file is\n"
         "saved automatically (like -O); Use --stdout to print to the terminal\n"
@@ -62,8 +65,12 @@ int parse_args(int argc, char **argv, cli_options *opts)
         {
             if (++i >= argc)
                 return -1;
-            if (opts->num_headers < MAX_HEADERS)
-                opts->headers[opts->num_headers++] = argv[i];
+            if (opts->num_headers >= MAX_HEADERS)
+            {
+                fprintf(stderr, "Error: too many -H options (max %d)\n", MAX_HEADERS);
+                return -2;
+            }
+            opts->headers[opts->num_headers++] = argv[i];
         }
         else if (!strcmp(arg, "-d"))
         {
@@ -87,6 +94,18 @@ int parse_args(int argc, char **argv, cli_options *opts)
                 return -1;
             opts->timeout_sec = atoi(argv[i]);
         }
+        else if (!strcmp(arg, "--max-time"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->max_time_sec = atoi(argv[i]);
+        }
+        else if (!strcmp(arg, "-x") || !strcmp(arg, "--proxy"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->proxy = argv[i];
+        }
         else if (!strcmp(arg, "--cacert"))
         {
             if (++i >= argc)
@@ -101,7 +120,7 @@ int parse_args(int argc, char **argv, cli_options *opts)
         {
             opts->follow_redirects = 1;
         }
-        else if (!strcmp(arg, "-k"))
+        else if (!strcmp(arg, "-k") || !strcmp(arg, "--insecure"))
         {
             opts->insecure = 1;
         }
@@ -135,18 +154,42 @@ void setup_ca(const cli_options *opts)
 {
     int ok;
 
+    // Nothing is verified in insecure mode, so there is nothing to load
+    if (opts->insecure)
+        return;
+
     if (opts->ca_file)
         ok = (mhttp_set_ca_file(opts->ca_file) == MHTTP_OK);
     else
         ok = (mhttp_load_system_ca() == MHTTP_OK) || (mhttp_ca_update(CA_CACHE_PATH, CA_MAX_AGE_SEC) == MHTTP_OK);
 
     if (!ok)
-        fprintf(stderr, "Warning: No CA certificates loaded. HTTPS requests may fail (use -k or --cacert)\n");
+        fprintf(stderr,
+            "Warning: no CA certificates found, HTTPS certificates cannot be verified.\n"
+            "Use --cacert FILE, or --insecure to skip verification at your own risk\n"
+            "(the connection can be intercepted or modified).\n");
+}
+
+// One session for the whole run: redirects to the same server reuse the connection
+static mhttp_session *g_session;
+
+void cli_cleanup(void)
+{
+    mhttp_session_free(g_session);
+    g_session = NULL;
 }
 
 void fill_request(mhttp_request *req, const cli_options *opts)
 {
     mhttp_request_init(req, opts->url);
+
+    if (!g_session)
+        g_session = mhttp_session_new();
+
+    req->session = g_session;
+    req->proxy = opts->proxy;
+    req->proxy_from_env = 1;
+    req->total_timeout_ms = opts->max_time_sec > 0 ? opts->max_time_sec * 1000 : 0;
 
     if (opts->method)
         req->method = opts->method;

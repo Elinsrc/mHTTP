@@ -25,6 +25,8 @@ typedef struct
     int auto_save;
     int force_stdout;
     int timeout_sec;
+    int max_time_sec;
+    const char *proxy;
 } cli_options;
 
 void print_usage(void);
@@ -34,6 +36,9 @@ int parse_args(int argc, char **argv, cli_options *opts);
 void setup_ca(const cli_options *opts);
 
 void fill_request(mhttp_request *req, const cli_options *opts);
+
+// Frees what fill_request() shares between requests; call before mhttp_global_cleanup()
+void cli_cleanup(void);
 
 const char *basename_of(const char *path);
 

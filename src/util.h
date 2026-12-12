@@ -27,6 +27,9 @@ typedef struct
 } mh_strbuf;
 
 int  mh_sb_addf(mh_strbuf *b, const char *fmt, ...);
+
+// Writes the base64 form of src as a C string. out needs 4 * ((n + 2) / 3) + 1 bytes
+void mh_base64(const void *src, size_t n, char *out);
 void mh_sb_free(mh_strbuf *b);
 
 #endif
