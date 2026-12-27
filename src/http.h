@@ -37,6 +37,7 @@ typedef struct
 {
     const mh_url *proxy; // NULL = direct connection
     const char *origin_auth; // "user:password" for Basic authentication, or NULL
+    const char *cookie_header; // "k1=v1; k2=v2" from session cookie jar, or NULL
     int64_t total_deadline; // INT64_MAX = no limit
     mhttp_session *session; // NULL = do not keep the connection
 } mh_route;

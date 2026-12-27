@@ -51,7 +51,7 @@ typedef enum mhttp_error
    MHTTP_ERR_READ_CB
 } mhttp_error;
 
-// Pool of idle keep-alive connections, see mhttp_session_new()
+// Pool of idle keep-alive connections and optional cookie jar, see mhttp_session_new()
 typedef struct mhttp_session mhttp_session;
 
 typedef size_t (*mhttp_write_fn)(const void *data, size_t len, void *user);
@@ -99,7 +99,7 @@ typedef struct mhttp_request
       the connection may stay idle. DNS lookups are not covered */
    int total_timeout_ms;
 
-   // Reuse connections between requests. NULL = a new connection per request
+   // Reuse connections (and cookies, if enabled) between requests. NULL = no session
    mhttp_session *session;
 
    /* Proxy as "http://[user:pass@]host[:port]", "https://...", "socks5://..."
@@ -109,7 +109,7 @@ typedef struct mhttp_request
 
    /* With proxy == NULL, use the http_proxy / https_proxy / all_proxy and
       no_proxy environment variables */
-   int proxy_from_env;
+    int proxy_from_env;
 } mhttp_request;
 
 typedef struct mhttp_response
@@ -151,12 +151,21 @@ mhttp_error mhttp_get(const char *url, int timeout_ms, mhttp_response *res);
 mhttp_error mhttp_post(const char *url, const char *content_type, const void *body, size_t len, int timeout_ms, mhttp_response *res);
 void mhttp_response_free(mhttp_response *res);
 
-/* Keep-alive. Create a session, set it in mhttp_request.session and requests to
-   the same server reuse one connection instead of connecting every time.
-   A session must not be used by several threads at once. Free every session
-   before mhttp_global_cleanup() */
+/* Keep-alive & cookie jar. Create a session, set it in mhttp_request.session
+   and requests to the same server reuse connections. Free every session before
+   mhttp_global_cleanup() */
 mhttp_session *mhttp_session_new(void);
 void mhttp_session_free(mhttp_session *session);
+
+/* Cookie jar controls on a session (disabled by default). When enabled,
+   Set-Cookie response headers (including redirects) are stored and matching
+   Cookie headers are automatically sent on subsequent requests */
+void mhttp_session_enable_cookies(mhttp_session *session, int enable);
+void mhttp_session_clear_cookies(mhttp_session *session);
+int mhttp_session_cookie_count(mhttp_session *session);
+mhttp_error mhttp_session_set_cookie(mhttp_session *session, const char *url, const char *set_cookie);
+mhttp_error mhttp_session_load_cookies(mhttp_session *session, const char *path);
+mhttp_error mhttp_session_save_cookies(mhttp_session *session, const char *path);
 
 int mhttp_response_header(const mhttp_response *res, const char *name, char *out, size_t outsz);
 

@@ -16,4 +16,8 @@ mh_conn *mh_pool_take(mhttp_session *s, const char *key);
    The session owns it from now on */
 void mh_pool_put(mhttp_session *s, const char *key, mh_conn *c);
 
+// Thread-safe session cookie jar helpers
+mhttp_error mh_session_cookie_header(mhttp_session *s, const mh_url *url, char **out);
+void mh_session_ingest_cookies(mhttp_session *s, const mh_url *url, const mhttp_response *res);
+
 #endif

@@ -12,7 +12,7 @@ TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), and response
 - Streaming request uploads (fixed `Content-Length` or `Transfer-Encoding: chunked`)
 - Redirects (301, 302, 303, 307, 308) with a configurable limit
 - Connect timeout, idle/stall timeout, a total timeout for the whole request and cancellation
-- Keep-alive: sessions reuse connections (including TLS) between requests
+- Keep-alive & Cookie Jar: sessions reuse connections (including TLS) and optionally manage RFC 6265 cookies with Netscape `cookies.txt` persistence
 - Proxies: `http://`, `https://` (TLS-to-proxy and TLS-in-TLS), `socks5://` and `socks5h://` with authentication, `CONNECT` tunnels, `http_proxy` / `https_proxy` / `all_proxy` / `no_proxy`
 - Basic authentication from `user:password@host` in the URL
 - Streaming responses through a callback, with progress reporting
@@ -51,32 +51,34 @@ CMake options:
 Usage: mhttp-cli [options] URL
 
 Options:
-  -X METHOD        HTTP method (GET, POST, PUT, DELETE, etc.)
-  -I, --head       Fetch HTTP headers only (same as -X HEAD -i)
-  -H "N: V"        Extra HTTP header (can be repeated, max 32)
-  -d DATA          Request body data (sets default method to POST)
-  -T FILE          Upload FILE as the request body (sets default method to PUT;
-                   use -T - to read from stdin with chunked transfer)
-  -o FILE          Write response body to FILE
-  -O               Save to a file using the remote file name (from
-                   Content-Disposition or the URL path); cannot be
-                   combined with -o or -C
-  -C               Resume/continue a partially downloaded FILE (requires -o)
-  --stdout         Never auto-save, always print the body to stdout
-  -L               Follow HTTP redirects
-  -k, --insecure   Do not verify TLS certificates (at your own risk)
-  -i               Include HTTP response headers in output
-  -s               Do not show the download progress bar
-  -v, --verbose    Show connection, TLS and transfer details during download
-  --no-decompress  Ask for identity encoding and do not decompress responses
-  --cacert FILE    Path to CA bundle file
-  -m SEC           Idle/stall timeout in seconds (0 = no limit, default: 30)
-  --max-time SEC   Limit for the whole transfer in seconds (0 = no limit)
-  -x, --proxy URL  Proxy URL: http://, https://, socks5:// or socks5h://
-                   (e.g. socks5h://user:pass@host:1080, "" = no proxy);
-                   http_proxy, https_proxy, all_proxy and no_proxy are used by default
-  -h, --help       Show this help text and exit
-  -V, --version    Show version and library details and exit
+  -X METHOD              HTTP method (GET, POST, PUT, DELETE, etc.)
+  -I, --head             Fetch HTTP headers only (same as -X HEAD -i)
+  -H "N: V"              Extra HTTP header (can be repeated, max 32)
+  -d DATA                Request body data (sets default method to POST)
+  -T FILE                Upload FILE as the request body (sets default method to PUT;
+                         use -T - to read from stdin with chunked transfer)
+  -b, --cookie ARG       Send cookies from "NAME=VAL; ..." string or Netscape file
+  -c, --cookie-jar FILE  Save received cookies to FILE in Netscape format
+  -o FILE                Write response body to FILE
+  -O                     Save to a file using the remote file name (from
+                         Content-Disposition or the URL path); cannot be
+                         combined with -o or -C
+  -C                     Resume/continue a partially downloaded FILE (requires -o)
+  --stdout               Never auto-save, always print the body to stdout
+  -L                     Follow HTTP redirects
+  -k, --insecure         Do not verify TLS certificates (at your own risk)
+  -i                     Include HTTP response headers in output
+  -s                     Do not show the download progress bar
+  -v, --verbose          Show connection, TLS and transfer details during download
+  --no-decompress        Ask for identity encoding and do not decompress responses
+  --cacert FILE          Path to CA bundle file
+  -m SEC                 Idle/stall timeout in seconds (0 = no limit, default: 30)
+  --max-time SEC         Limit for the whole transfer in seconds (0 = no limit)
+  -x, --proxy URL        Proxy URL: http://, https://, socks5:// or socks5h://
+                         (e.g. socks5h://user:pass@host:1080, "" = no proxy);
+                         http_proxy, https_proxy, all_proxy and no_proxy are used by default
+  -h, --help             Show this help text and exit
+  -V, --version          Show version and library details and exit
 ```
 
 If the URL is a direct link to a file and stdout is a terminal, the file is saved automatically (like `-O`). Use `--stdout` to print it instead. Press Ctrl+C to interrupt a download; the partial file is kept and can be resumed with `-C`.
@@ -105,6 +107,10 @@ mhttp-cli -H "Content-Type: application/json" -d '{"name":"test"}' https://examp
 # Upload a file (PUT with Content-Length) or stream from stdin (chunked)
 mhttp-cli -H "Content-Type: application/json" -T payload.json https://example.com/upload
 printf 'hello' | mhttp-cli -X POST -T - https://example.com/upload
+
+# Store cookies across redirects and reuse them in the next call
+mhttp-cli -L -c cookies.txt "https://httpbin.org/cookies/set?session=xyz"
+mhttp-cli -b cookies.txt https://httpbin.org/cookies
 ```
 
 ## Library usage
@@ -233,6 +239,27 @@ mhttp_session_free(session); // before mhttp_global_cleanup()
 
 A session keeps up to 8 idle connections for 30 seconds each. A connection that the server closed in the meantime is detected and replaced. If a kept connection breaks before the server answered with a single byte, the request is repeated once on a new connection, unless it is a `POST` or `PATCH` whose request was already sent or a streaming upload where `on_read` has already been invoked. A session can be shared by several threads: each request takes a connection for itself, so no two threads ever use the same one.
 
+### Cookies
+
+A session also includes an optional RFC 6265 cookie jar (disabled by default):
+
+```c
+mhttp_session *session = mhttp_session_new();
+mhttp_session_enable_cookies(session, 1);
+mhttp_session_load_cookies(session, "cookies.txt");
+
+mhttp_request_init(&req, "https://example.com/login");
+req.session = session;
+req.follow_redirects = 1;
+mhttp_perform(&req, &res);
+mhttp_response_free(&res);
+
+mhttp_session_save_cookies(session, "cookies.txt");
+mhttp_session_free(session);
+```
+
+When enabled, `Set-Cookie` headers from every response (including intermediate redirects) are stored and matching `Cookie` headers are attached automatically according to domain, path, `Secure`, `Max-Age`/`Expires`, and `__Secure-`/`__Host-` rules. An explicit `Cookie` header passed in `req.headers` overrides the jar for that request. Additional helpers: `mhttp_session_set_cookie()`, `mhttp_session_clear_cookies()`, and `mhttp_session_cookie_count()`.
+
 ### Timeouts
 
 `timeout_ms` limits how long the connection may stay idle while connecting, sending or receiving. A server that sends one byte every few seconds never trips it, so set `total_timeout_ms` to limit the whole request, including redirects and the body. DNS lookups are not covered by either.
@@ -260,7 +287,7 @@ Always call `mhttp_response_free()`, even after an error.
 
 - A URL without a scheme is always treated as `https://`. There is no silent fallback to plain `http://`.
 - A redirect from `https://` to `http://` is refused (`MHTTP_ERR_PROTOCOL`).
-- When a redirect leads to another origin (scheme, host or port), the `Authorization`, `Proxy-Authorization` and `Cookie` headers are dropped. Other headers such as `Range` and `Content-Type` are kept.
+- When a redirect leads to another origin (scheme, host or port), the `Authorization`, `Proxy-Authorization` and `Cookie` headers are dropped (while an enabled session cookie jar evaluates cookies separately for the new target origin). Other headers such as `Range` and `Content-Type` are kept.
 - Relative `Location` values are resolved per RFC 3986, including `?query`, `./`, `../` and fragments. Spaces and non-ASCII bytes in a URL path are percent-encoded.
 - `user:password@host` in a URL is sent as Basic authentication to that origin only, and dropped when a redirect leaves it.
 - Control characters in the host, the method or a header (for example CR/LF) are rejected, so they cannot be used to inject headers or requests.
@@ -281,7 +308,7 @@ If no certificates are loaded, HTTPS requests fail with `MHTTP_ERR_NO_CA`. Verif
 mHTTP can be used from any number of threads:
 
 - `mhttp_perform()` and `mhttp_get()` / `mhttp_post()` may run in parallel. Each call needs its own `mhttp_request` and `mhttp_response`.
-- One `mhttp_session` may be shared by all threads. Idle connections are kept in a pool, and a connection is handed to one request at a time.
+- One `mhttp_session` may be shared by all threads. Idle connections are kept in a pool, and a connection is handed to one request at a time; cookie jar reads and updates are serialized internally.
 - `mhttp_global_init()` and `mhttp_global_cleanup()` are counted and may be called from several threads. Every successful init needs one cleanup, and the library is shut down by the last one.
 - CA certificates can be replaced while requests are running (`mhttp_set_ca_file()`, `mhttp_set_ca_pem()`, `mhttp_load_system_ca()`, `mhttp_ca_update()`). Requests that are already running keep the bundle they started with.
 

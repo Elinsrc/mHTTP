@@ -260,6 +260,9 @@ static mhttp_error send_request(mh_conn *c, const mhttp_request *req, const mh_m
         ok &= mh_sb_addf(&head, "Proxy-Authorization: Basic %s\r\n", enc);
     }
 
+    if (route->cookie_header && route->cookie_header[0] && !has_header(msg->headers, "Cookie"))
+        ok &= mh_sb_addf(&head, "Cookie: %s\r\n", route->cookie_header);
+
     if (msg->headers)
     {
         for (const char *const *h = msg->headers; *h; h++)

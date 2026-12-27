@@ -30,6 +30,8 @@ void print_usage(void)
         "  -H \"N: V\"        Extra HTTP header (can be repeated, max %d)\n"
         "  -d DATA          Request body data (sets default method to POST)\n"
         "  -T FILE          Upload FILE (streamed; \"-\" for stdin, default method PUT)\n"
+        "  -b, --cookie ARG Send cookies from \"NAME=VAL; ...\" string or Netscape file\n"
+        "  -c, --cookie-jar FILE  Save received cookies to FILE in Netscape format\n"
         "  -o FILE          Write response body to FILE\n"
         "  -O               Save to a file using the remote file name (from\n"
         "                   Content-Disposition or the URL path); cannot be\n"
@@ -115,6 +117,18 @@ int parse_args(int argc, char **argv, cli_options *opts)
             if (++i >= argc)
                 return -1;
             opts->upload_file = argv[i];
+        }
+        else if (!strcmp(arg, "-b") || !strcmp(arg, "--cookie"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->cookie_in = argv[i];
+        }
+        else if (!strcmp(arg, "-c") || !strcmp(arg, "--cookie-jar"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->cookie_out = argv[i];
         }
         else if (!strcmp(arg, "-o"))
         {
@@ -231,6 +245,9 @@ void fill_request(mhttp_request *req, const cli_options *opts)
 
     if (!g_session)
         g_session = mhttp_session_new();
+
+    if (g_session && ((opts->cookie_in && !strchr(opts->cookie_in, '=')) || opts->cookie_out))
+        mhttp_session_enable_cookies(g_session, 1);
 
     req->session = g_session;
     req->proxy = opts->proxy;

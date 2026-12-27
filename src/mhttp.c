@@ -5,6 +5,7 @@
 #include "ca.h"
 #include "http.h"
 #include "platform.h"
+#include "pool.h"
 #include "proxy.h"
 #include "threading.h"
 #include "url.h"
@@ -30,9 +31,9 @@
 #include <zstd.h>
 #endif
 
-#define DEFAULT_TIMEOUT_MS 10000
+#define DEFAULT_TIMEOUT_MS    10000
 #define DEFAULT_MAX_REDIRECTS 5
-#define DEFAULT_MAX_BODY (64u * 1024u * 1024u)
+#define DEFAULT_MAX_BODY      (64u * 1024u * 1024u)
 
 // Init and cleanup are counted: every successful mhttp_global_init() needs one mhttp_global_cleanup(), and the library is torn down by the last one. Both may be called from any thread
 static mh_mutex g_init_lock = MH_MUTEX_INIT;
@@ -297,6 +298,7 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
         mh_url u, proxy_u;
         mh_route route;
         char origin[320];
+        char *jar_cookie = NULL;
         char *next;
         int64_t connect_deadline;
         int was_https, use_proxy = 0;
@@ -345,14 +347,31 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
             break;
         }
 
+        if (req->session)
+        {
+            e = mh_session_cookie_header(req->session, &u, &jar_cookie);
+            if (e)
+            {
+                mh_url_free(&proxy_u);
+                mh_url_free(&u);
+                mh_fail(res, e, "out of memory");
+                break;
+            }
+        }
+
         // Credentials of the URL itself win, otherwise those of the first URL are kept for the same origin only
         route.proxy = use_proxy ? &proxy_u : NULL;
         route.origin_auth = u.userinfo[0] ? u.userinfo : (crossed_origin ? NULL : first_userinfo);
+        route.cookie_header = jar_cookie;
         route.total_deadline = total_deadline;
         route.session = req->session;
 
         e = mh_http_exchange(req, &msg, &u, &route, connect_deadline, stall_timeout_ms, res, location);
+        free(jar_cookie);
         mh_url_free(&proxy_u);
+
+        if (!e && req->session && res->headers)
+            mh_session_ingest_cookies(req->session, &u, res);
 
         if (e || !location[0])
         {

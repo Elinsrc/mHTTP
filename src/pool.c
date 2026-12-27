@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Elinsrc
 
 #include "pool.h"
+#include "cookie.h"
 #include "platform.h"
+#include "util.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,8 @@ struct mhttp_session
         char key[MH_POOL_KEY_MAX];
         int64_t since;
     } slot[MH_POOL_SLOTS];
+
+    mh_cookie_jar jar;
 };
 
 mhttp_session *mhttp_session_new(void)
@@ -47,6 +51,7 @@ void mhttp_session_free(mhttp_session *s)
         if (s->slot[i].c)
             drop(s, i);
 
+    mh_cookie_jar_free(&s->jar);
     mh_mutex_destroy(&s->lock);
     free(s);
 }
@@ -123,6 +128,125 @@ void mh_pool_put(mhttp_session *s, const char *key, mh_conn *c)
     s->slot[free_slot].c = c;
     s->slot[free_slot].since = mh_now_ms();
     memcpy(s->slot[free_slot].key, key, strlen(key) + 1);
+
+    mh_mutex_unlock(&s->lock);
+}
+
+void mhttp_session_enable_cookies(mhttp_session *s, int enable)
+{
+    if (!s)
+        return;
+
+    mh_mutex_lock(&s->lock);
+    s->jar.enabled = (enable != 0);
+    mh_mutex_unlock(&s->lock);
+}
+
+void mhttp_session_clear_cookies(mhttp_session *s)
+{
+    if (!s)
+        return;
+
+    mh_mutex_lock(&s->lock);
+    mh_cookie_jar_clear(&s->jar);
+    mh_mutex_unlock(&s->lock);
+}
+
+int mhttp_session_cookie_count(mhttp_session *s)
+{
+    int n;
+
+    if (!s)
+        return 0;
+
+    mh_mutex_lock(&s->lock);
+    n = mh_cookie_jar_count(&s->jar);
+    mh_mutex_unlock(&s->lock);
+    return n;
+}
+
+mhttp_error mhttp_session_set_cookie(mhttp_session *s, const char *url, const char *set_cookie)
+{
+    mhttp_response dummy = {0};
+    mh_url u;
+    mhttp_error e;
+
+    if (!s || !url || !set_cookie)
+        return MHTTP_ERR_PARAM;
+
+    e = mh_url_parse(url, &u, &dummy);
+    if (e)
+        return e;
+
+    mh_mutex_lock(&s->lock);
+    e = mh_cookie_jar_set_line(&s->jar, &u, set_cookie);
+    mh_mutex_unlock(&s->lock);
+
+    mh_url_free(&u);
+    return e;
+}
+
+mhttp_error mhttp_session_load_cookies(mhttp_session *s, const char *path)
+{
+    mhttp_error e;
+
+    if (!s || !path)
+        return MHTTP_ERR_PARAM;
+
+    mh_mutex_lock(&s->lock);
+    e = mh_cookie_jar_load(&s->jar, path);
+    mh_mutex_unlock(&s->lock);
+    return e;
+}
+
+mhttp_error mhttp_session_save_cookies(mhttp_session *s, const char *path)
+{
+    mhttp_error e;
+
+    if (!s || !path)
+        return MHTTP_ERR_PARAM;
+
+    mh_mutex_lock(&s->lock);
+    e = mh_cookie_jar_save(&s->jar, path);
+    mh_mutex_unlock(&s->lock);
+    return e;
+}
+
+mhttp_error mh_session_cookie_header(mhttp_session *s, const mh_url *url, char **out)
+{
+    mhttp_error e;
+
+    *out = NULL;
+    if (!s || !url)
+        return MHTTP_OK;
+
+    mh_mutex_lock(&s->lock);
+    e = mh_cookie_jar_build_header(&s->jar, url, out);
+    mh_mutex_unlock(&s->lock);
+    return e;
+}
+
+void mh_session_ingest_cookies(mhttp_session *s, const mh_url *url, const mhttp_response *res)
+{
+    const char *cursor = NULL;
+    char name[64];
+    char val[8192];
+
+    if (!s || !url || !res || !res->headers)
+        return;
+
+    mh_mutex_lock(&s->lock);
+    if (!s->jar.enabled)
+    {
+        mh_mutex_unlock(&s->lock);
+        return;
+    }
+
+    while (mhttp_response_header_next(res, &cursor, name, sizeof name, val, sizeof val))
+    {
+        if (mh_ci_ncmp(name, "Set-Cookie", 10) == 0 && name[10] == 0)
+            mh_cookie_jar_set_line(&s->jar, url, val);
+    }
 
     mh_mutex_unlock(&s->lock);
 }

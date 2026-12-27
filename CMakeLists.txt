@@ -18,7 +18,7 @@ configure_file(
 )
 
 option(MHTTP_WITH_ZLIB "Enable gzip/deflate response decompression" ON)
-option(MHTTP_WITH_BROTLI "Enable Brotli (br) response decompression"  ON)
+option(MHTTP_WITH_BROTLI "Enable Brotli (br) response decompression" ON)
 option(MHTTP_WITH_ZSTD "Enable Zstandard (zstd) response decompression" ON)
 option(MHTTP_BUILD_CLI "Build the mHTTP command line tool" ON)
 
@@ -51,6 +51,7 @@ add_library(mhttp
     src/conn.c
     src/tls.c
     src/ca.c
+    src/cookie.c
     src/http.c
     src/threading.c
     src/pool.c

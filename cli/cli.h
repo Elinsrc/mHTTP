@@ -16,6 +16,8 @@ typedef struct
     const char *data;
     const char *method;
     const char *ca_file;
+    const char *cookie_in;
+    const char *cookie_out;
     const char *headers[MAX_HEADERS + 1];
     int num_headers;
     int insecure;

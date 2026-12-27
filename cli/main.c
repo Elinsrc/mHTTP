@@ -67,8 +67,10 @@ static int run(const cli_options *user_opts)
     mhttp_error err;
     transfer_ctx tc;
     FILE *upload_f = NULL;
-    const char *combined_headers[MAX_HEADERS + 2];
+    const char *combined_headers[MAX_HEADERS + 3];
+    int extra_headers = 0;
     char range_value[64];
+    char *cookie_header = NULL;
     int save_to_file;
     int show_progress;
     int auto_mode = 0;
@@ -133,6 +135,42 @@ static int run(const cli_options *user_opts)
     req.is_cancelled = is_cancelled_cb;
     req.is_cancelled_user = NULL;
 
+    for (int i = 0; i < opts->num_headers; i++)
+        combined_headers[extra_headers++] = opts->headers[i];
+
+    if (opts->cookie_in)
+    {
+        if (strchr(opts->cookie_in, '='))
+        {
+            size_t len = strlen(opts->cookie_in) + 9;
+            cookie_header = malloc(len);
+            if (!cookie_header)
+            {
+                fprintf(stderr, "mhttp: out of memory\n");
+                return 1;
+            }
+            snprintf(cookie_header, len, "Cookie: %s", opts->cookie_in);
+            combined_headers[extra_headers++] = cookie_header;
+        }
+        else if (req.session)
+        {
+            // Allow -b jar.txt -c jar.txt on the first run when jar.txt does not exist yet
+            if (file_size64(opts->cookie_in) >= 0)
+            {
+                if (mhttp_session_load_cookies(req.session, opts->cookie_in) != MHTTP_OK)
+                {
+                    perror(opts->cookie_in);
+                    return 1;
+                }
+            }
+            else if (!opts->cookie_out)
+            {
+                perror(opts->cookie_in);
+                return 1;
+            }
+        }
+    }
+
     if (opts->upload_file)
     {
         if (strcmp(opts->upload_file, "-") == 0)
@@ -148,12 +186,14 @@ static int run(const cli_options *user_opts)
 
             if (sz < 0)
             {
+                free(cookie_header);
                 perror(opts->upload_file);
                 return 1;
             }
 
             if ((uint64_t)sz > (uint64_t)SIZE_MAX)
             {
+                free(cookie_header);
                 fprintf(stderr, "mhttp: upload file too large: %s\n", opts->upload_file);
                 return 1;
             }
@@ -163,6 +203,7 @@ static int run(const cli_options *user_opts)
                 upload_f = fopen(opts->upload_file, "rb");
                 if (!upload_f)
                 {
+                    free(cookie_header);
                     perror(opts->upload_file);
                     return 1;
                 }
@@ -206,23 +247,17 @@ static int run(const cli_options *user_opts)
             {
                 if (upload_f && upload_f != stdin)
                     fclose(upload_f);
+                free(cookie_header);
                 perror(opts->out_file);
                 return 1;
             }
 
             if (tc.resume_offset > 0)
             {
-                int i;
                 char sz_buf[32];
 
-                for (i = 0; i < opts->num_headers; i++)
-                    combined_headers[i] = opts->headers[i];
-
                 snprintf(range_value, sizeof range_value, "Range: bytes=%lld-", (long long)tc.resume_offset);
-                combined_headers[i++] = range_value;
-                combined_headers[i] = NULL;
-
-                req.headers = combined_headers;
+                combined_headers[extra_headers++] = range_value;
 
                 if (!opts->silent)
                 {
@@ -258,13 +293,30 @@ static int run(const cli_options *user_opts)
         }
     }
 
+    if (extra_headers > 0)
+    {
+        combined_headers[extra_headers] = NULL;
+        req.headers = combined_headers;
+    }
+
     err = mhttp_perform(&req, &res);
+
+    free(cookie_header);
 
     if (upload_f && upload_f != stdin)
         fclose(upload_f);
 
     if (tc.f)
         fclose(tc.f);
+
+    if (opts->cookie_out && req.session && (err == MHTTP_OK || err == MHTTP_ERR_HTTP))
+    {
+        if (mhttp_session_save_cookies(req.session, opts->cookie_out) != MHTTP_OK)
+        {
+            perror(opts->cookie_out);
+            exit_code = 1;
+        }
+    }
 
     if (tc.auto_detect && tc.auto_name)
     {
@@ -338,7 +390,8 @@ static int run(const cli_options *user_opts)
                 fprintf(stderr, "Already complete - %s\n", tc.label ? tc.label : opts->out_file);
         }
 
-        exit_code = 0;
+        if (exit_code == 0)
+            exit_code = 0;
     }
     else if (err != MHTTP_OK)
     {
@@ -358,9 +411,7 @@ static int run(const cli_options *user_opts)
         int64_t elapsed_ms = tc.started ? (now_ms() - tc.start_ms) : 0;
         double avg_speed = tc.started ? (double)tc.session_bytes * 1000.0 / (double)(elapsed_ms > 0 ? elapsed_ms : 1) : 0.0;
         char total_str[32], avg_str[32], time_str[32];
-        const char *done_target = tc.out_path ? tc.out_path
-                                              : (is_head ? "(HEAD request, no body)"
-                                                         : "(empty response, nothing saved)");
+        const char *done_target = tc.out_path ? tc.out_path : (is_head ? "(HEAD request, no body)" : "(empty response, nothing saved)");
 
         format_size(total_bytes, total_str, sizeof total_str);
         format_speed(avg_speed, avg_str, sizeof avg_str);
