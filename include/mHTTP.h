@@ -15,7 +15,16 @@ extern "C" {
 
 #define MHTTP_VERSION "mHTTP r" MHTTP_GIT_COMMIT_COUNT "-" MHTTP_GIT_COMMIT " (" MHTTP_GIT_BRANCH ")"
 
-typedef enum mhttp_error 
+/* Decompression bitmask for mhttp_request.accept_decompression.
+   MHTTP_DECOMPRESS_ALL (1) enables every algorithm compiled into the library */
+#define MHTTP_DECOMPRESS_NONE 0
+#define MHTTP_DECOMPRESS_ALL 1
+#define MHTTP_DECOMPRESS_GZIP (1 << 1)
+#define MHTTP_DECOMPRESS_DEFLATE (1 << 2)
+#define MHTTP_DECOMPRESS_BR (1 << 3)
+#define MHTTP_DECOMPRESS_ZSTD (1 << 4)
+
+typedef enum mhttp_error
 {
    MHTTP_OK = 0,
    MHTTP_ERR_PARAM,
@@ -45,7 +54,7 @@ typedef size_t (*mhttp_write_fn)(const void *data, size_t len, void *user);
 typedef int (*mhttp_progress_fn)(int64_t now, int64_t total, void *user);
 typedef int (*mhttp_cancel_fn)(void *user);
 
-typedef struct mhttp_request 
+typedef struct mhttp_request
 {
    const char *url;
    const char *method;
@@ -60,7 +69,10 @@ typedef struct mhttp_request
    int follow_redirects;
    int max_redirects;
    int insecure;
+
+   // Bitmask of MHTTP_DECOMPRESS_* flags (MHTTP_DECOMPRESS_ALL by default if supported)
    int accept_decompression;
+
    size_t max_body_size;
 
    mhttp_write_fn on_data;
@@ -78,8 +90,9 @@ typedef struct mhttp_request
    // Reuse connections between requests. NULL = a new connection per request
    mhttp_session *session;
 
-   /* Proxy as "http://[user:pass@]host[:port]". "" = never use a proxy.
-      NULL = no proxy, unless proxy_from_env is set */
+   /* Proxy as "http://[user:pass@]host[:port]", "https://...", "socks5://..."
+      or "socks5h://...". "" = never use a proxy. NULL = no proxy, unless
+      proxy_from_env is set */
    const char *proxy;
 
    /* With proxy == NULL, use the http_proxy / https_proxy / all_proxy and
@@ -87,7 +100,7 @@ typedef struct mhttp_request
    int proxy_from_env;
 } mhttp_request;
 
-typedef struct mhttp_response 
+typedef struct mhttp_response
 {
    int ok;
    int status;
@@ -96,6 +109,16 @@ typedef struct mhttp_response
    char *headers;
    uint8_t *body;
    size_t body_len;
+
+   // Body bytes received over the wire before decompression (populated even with on_data)
+   uint64_t raw_body_len;
+   int decompressed;
+
+   // Connection and timing metadata populated when response headers arrive
+   char http_version[16];
+   char tls_version[16];
+   char tls_cipher[64];
+   int ttfb_ms;
 
    // URL of the last request after following redirects (freed by mhttp_response_free)
    char *effective_url;
@@ -131,6 +154,8 @@ const char *mhttp_ca_download_url(void);
 const char *mhttp_ca_system_source(void);
 int mhttp_ca_cert_count(void);
 const char *mhttp_zlib_version(void);
+const char *mhttp_brotli_version(void);
+const char *mhttp_zstd_version(void);
 
 #ifdef __cplusplus
 }

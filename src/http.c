@@ -15,13 +15,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <mbedtls/ssl.h>
+
 #ifdef MHTTP_WITH_ZLIB
 #include <zlib.h>
 #endif
 
+#ifdef MHTTP_WITH_BROTLI
+#include <brotli/decode.h>
+#endif
+
+#ifdef MHTTP_WITH_ZSTD
+#include <zstd.h>
+#endif
+
 #define MH_LINE_MAX 8192
 #define MH_HEADERS_MAX 65536
-#define MH_DRAIN_MAX 65536      /* redirect bodies up to this size are read to keep the connection */
+#define MH_DRAIN_MAX 65536 /* redirect bodies up to this size are read to keep the connection */
 
 static int needs_content_length(const mh_message *m)
 {
@@ -40,23 +50,74 @@ static int has_header(const char *const *headers, const char *name)
     return 0;
 }
 
-static int want_decompression(const mhttp_request *req, const mh_message *msg)
+/* Resolves requested decompression flags against the decoders built into the library.
+   Range requests and caller-supplied Accept-Encoding headers opt out so raw bytes stay intact */
+static int effective_encodings(const mhttp_request *req, const mh_message *msg)
 {
-#ifdef MHTTP_WITH_ZLIB
-    return req->accept_decompression && !has_header(msg->headers, "Range") && !has_header(msg->headers, "Accept-Encoding");
-#else
-    (void)req;
-    (void)msg;
-    return 0;
+    int mask;
+
+    if (!req->accept_decompression || has_header(msg->headers, "Range") || has_header(msg->headers, "Accept-Encoding"))
+        return 0;
+
+    if (req->accept_decompression == MHTTP_DECOMPRESS_ALL)
+        mask = MHTTP_DECOMPRESS_GZIP | MHTTP_DECOMPRESS_DEFLATE | MHTTP_DECOMPRESS_BR | MHTTP_DECOMPRESS_ZSTD;
+    else
+        mask = req->accept_decompression;
+
+#ifndef MHTTP_WITH_ZLIB
+    mask &= ~(MHTTP_DECOMPRESS_GZIP | MHTTP_DECOMPRESS_DEFLATE);
 #endif
+#ifndef MHTTP_WITH_BROTLI
+    mask &= ~MHTTP_DECOMPRESS_BR;
+#endif
+#ifndef MHTTP_WITH_ZSTD
+    mask &= ~MHTTP_DECOMPRESS_ZSTD;
+#endif
+
+    return mask;
 }
 
-static const char *accept_encoding_line(const mhttp_request *req, const mh_message *msg)
+static int append_accept_encoding(mh_strbuf *head, const mhttp_request *req, const mh_message *msg)
 {
-    if (has_header(msg->headers, "Accept-Encoding"))
-        return "";
+    int mask;
+    int first = 1;
 
-    return want_decompression(req, msg) ? "Accept-Encoding: gzip, deflate\r\n" : "Accept-Encoding: identity\r\n";
+    if (has_header(msg->headers, "Accept-Encoding"))
+        return 1;
+
+    mask = effective_encodings(req, msg);
+    if (!mask)
+        return mh_sb_addf(head, "Accept-Encoding: identity\r\n");
+
+    if (!mh_sb_addf(head, "Accept-Encoding: "))
+        return 0;
+
+    if (mask & MHTTP_DECOMPRESS_GZIP)
+    {
+        if (!mh_sb_addf(head, "%sgzip", first ? "" : ", "))
+            return 0;
+        first = 0;
+    }
+    if (mask & MHTTP_DECOMPRESS_DEFLATE)
+    {
+        if (!mh_sb_addf(head, "%sdeflate", first ? "" : ", "))
+            return 0;
+        first = 0;
+    }
+    if (mask & MHTTP_DECOMPRESS_BR)
+    {
+        if (!mh_sb_addf(head, "%sbr", first ? "" : ", "))
+            return 0;
+        first = 0;
+    }
+    if (mask & MHTTP_DECOMPRESS_ZSTD)
+    {
+        if (!mh_sb_addf(head, "%szstd", first ? "" : ", "))
+            return 0;
+        first = 0;
+    }
+
+    return mh_sb_addf(head, "\r\n");
 }
 
 static void refresh_stall(mh_conn *c, int stall_timeout_ms)
@@ -65,12 +126,17 @@ static void refresh_stall(mh_conn *c, int stall_timeout_ms)
     mh_conn_set_deadline(c, d);
 }
 
+static int is_http_proxy(const mh_route *r)
+{
+    return r->proxy && (r->proxy->scheme == MH_SCHEME_HTTP || r->proxy->scheme == MH_SCHEME_HTTPS);
+}
+
 static mhttp_error send_request(mh_conn *c, const mhttp_request *req, const mh_message *msg, const mh_url *url, const mh_route *route, int stall_timeout_ms)
 {
     mh_strbuf head = {0};
     mhttp_error e;
     int ok = 1;
-    int via_proxy = route->proxy && !url->https; // https goes through a CONNECT tunnel
+    int via_proxy = is_http_proxy(route) && !url->https; // https and SOCKS5 use a byte tunnel, not absolute-form requests
 
     // A proxy wants the full URL, a server only the path
     if (via_proxy)
@@ -87,7 +153,7 @@ static mhttp_error send_request(mh_conn *c, const mhttp_request *req, const mh_m
     if (!has_header(msg->headers, "Accept"))
         ok &= mh_sb_addf(&head, "Accept: */*\r\n");
 
-    ok &= mh_sb_addf(&head, "%s", accept_encoding_line(req, msg));
+    ok &= append_accept_encoding(&head, req, msg);
 
     // HTTP/1.1 connections stay open by default, ask for a close only when nobody reuses them
     if (!route->session && !has_header(msg->headers, "Connection"))
@@ -152,6 +218,49 @@ static int is_redirect(int st)
     return st == 301 || st == 302 || st == 303 || st == 307 || st == 308;
 }
 
+// Match a single encoding token exactly so substrings like "br" inside other names never trigger decompression
+static mh_encoding parse_content_encoding(const char *v)
+{
+    size_t len;
+
+    while (*v == ' ' || *v == '\t')
+        v++;
+
+    len = strlen(v);
+    while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t'))
+        len--;
+
+    if (len == 4 && mh_ci_ncmp(v, "gzip", 4) == 0)
+        return MH_ENC_GZIP;
+    if (len == 6 && mh_ci_ncmp(v, "x-gzip", 6) == 0)
+        return MH_ENC_GZIP;
+    if (len == 7 && mh_ci_ncmp(v, "deflate", 7) == 0)
+        return MH_ENC_DEFLATE;
+    if (len == 2 && mh_ci_ncmp(v, "br", 2) == 0)
+        return MH_ENC_BR;
+    if (len == 4 && mh_ci_ncmp(v, "zstd", 4) == 0)
+        return MH_ENC_ZSTD;
+
+    // Unknown or stacked encodings are left for the caller as-is
+    return MH_ENC_NONE;
+}
+
+static mh_encoding want_decode_encoding(const mhttp_request *req, const mh_message *msg, mh_encoding enc)
+{
+    int mask = effective_encodings(req, msg);
+
+    if (enc == MH_ENC_GZIP && (mask & MHTTP_DECOMPRESS_GZIP))
+        return enc;
+    if (enc == MH_ENC_DEFLATE && (mask & MHTTP_DECOMPRESS_DEFLATE))
+        return enc;
+    if (enc == MH_ENC_BR && (mask & MHTTP_DECOMPRESS_BR))
+        return enc;
+    if (enc == MH_ENC_ZSTD && (mask & MHTTP_DECOMPRESS_ZSTD))
+        return enc;
+
+    return MH_ENC_NONE;
+}
+
 static mhttp_error read_header_fields(mh_conn *c, mh_strbuf *raw, mh_head *h, int stall_timeout_ms)
 {
     char line[MH_LINE_MAX];
@@ -196,8 +305,7 @@ static mhttp_error read_header_fields(mh_conn *c, mh_strbuf *raw, mh_head *h, in
         }
         else if ((v = mh_header_value(line, "Content-Encoding")))
         {
-            if (mh_ci_contains(v, "gzip") || mh_ci_contains(v, "deflate"))
-                h->compressed = 1;
+            h->encoding = parse_content_encoding(v);
         }
         else if ((v = mh_header_value(line, "Location")))
         {
@@ -236,8 +344,10 @@ static mhttp_error read_head(mh_conn *c, mhttp_response *res, mh_head *h, int st
         h->keepalive = (line[7] == '1'); // HTTP/1.1 stays open unless told otherwise
         h->content_length = -1;
         h->chunked = 0;
-        h->compressed = 0;
+        h->encoding = MH_ENC_NONE;
         h->location[0] = 0;
+
+        snprintf(res->http_version, sizeof res->http_version, "HTTP/1.%c", line[7]);
 
         mh_sb_free(&raw);
         if (!mh_sb_addf(&raw, "%s\n", line))
@@ -269,15 +379,23 @@ fail:
     return e;
 }
 
-#ifdef MHTTP_WITH_ZLIB
 typedef struct
 {
+    mh_encoding enc;
+    int done;
+    uint64_t bytes_in;
+#ifdef MHTTP_WITH_ZLIB
     z_stream zs;
-    int zdone;
     int started;
     int raw_tried;
-} mh_zdecoder;
 #endif
+#ifdef MHTTP_WITH_BROTLI
+    BrotliDecoderState *br;
+#endif
+#ifdef MHTTP_WITH_ZSTD
+    ZSTD_DStream *zstd;
+#endif
+} mh_decoder;
 
 typedef struct
 {
@@ -288,9 +406,7 @@ typedef struct
     size_t cap;
     int discard; // read and throw away, at most limit bytes
     int64_t limit;
-#ifdef MHTTP_WITH_ZLIB
-    mh_zdecoder *z;
-#endif
+    mh_decoder *dec;
 } mh_sink;
 
 static mhttp_error sink_append(mh_sink *k, const uint8_t *data, size_t n)
@@ -347,25 +463,25 @@ static mhttp_error sink_emit(mh_sink *k, const uint8_t *data, size_t n)
 }
 
 #ifdef MHTTP_WITH_ZLIB
-static int zdecoder_init(mh_zdecoder *z, int windowBits)
+static int zdecoder_init(mh_decoder *d, int windowBits)
 {
-    memset(&z->zs, 0, sizeof z->zs);
-    return inflateInit2(&z->zs, windowBits) == Z_OK;
+    memset(&d->zs, 0, sizeof d->zs);
+    return inflateInit2(&d->zs, windowBits) == Z_OK;
 }
 
-static int zdecoder_fallback_raw(mh_zdecoder *z)
+static int zdecoder_fallback_raw(mh_decoder *d)
 {
-    inflateEnd(&z->zs);
-    return zdecoder_init(z, -15);
+    inflateEnd(&d->zs);
+    return zdecoder_init(d, -15);
 }
 
-static mhttp_error sink_inflate(mh_sink *k, const uint8_t *data, size_t n)
+static mhttp_error sink_zlib(mh_sink *k, const uint8_t *data, size_t n)
 {
     uint8_t out[16384];
-    mh_zdecoder *z = k->z;
-    z_stream *zs = &z->zs;
+    mh_decoder *d = k->dec;
+    z_stream *zs = &d->zs;
 
-    if (z->zdone)
+    if (d->done)
         return MHTTP_OK;
 
     zs->next_in = (Bytef *)data;
@@ -381,13 +497,14 @@ static mhttp_error sink_inflate(mh_sink *k, const uint8_t *data, size_t n)
 
         r = inflate(zs, Z_NO_FLUSH);
 
-        if (r == Z_DATA_ERROR && !z->started && !z->raw_tried)
+        // Some servers send raw deflate without a zlib wrapper despite saying "deflate"
+        if (r == Z_DATA_ERROR && !d->started && !d->raw_tried)
         {
-            z->raw_tried = 1;
-            if (!zdecoder_fallback_raw(z))
+            d->raw_tried = 1;
+            if (!zdecoder_fallback_raw(d))
                 return mh_fail(k->res, MHTTP_ERR_NOMEM, "cannot init decompressor");
 
-            zs = &z->zs;
+            zs = &d->zs;
             zs->next_in = (Bytef *)data;
             zs->avail_in = (uInt)n;
             continue;
@@ -396,7 +513,7 @@ static mhttp_error sink_inflate(mh_sink *k, const uint8_t *data, size_t n)
         if (r != Z_OK && r != Z_STREAM_END && r != Z_BUF_ERROR)
             return mh_fail(k->res, MHTTP_ERR_PROTOCOL, "corrupt compressed data (zlib %d)", r);
 
-        z->started = 1;
+        d->started = 1;
 
         e = sink_emit(k, out, sizeof out - zs->avail_out);
         if (e)
@@ -404,7 +521,7 @@ static mhttp_error sink_inflate(mh_sink *k, const uint8_t *data, size_t n)
 
         if (r == Z_STREAM_END)
         {
-            z->zdone = 1;
+            d->done = 1;
             break;
         }
 
@@ -419,6 +536,166 @@ static mhttp_error sink_inflate(mh_sink *k, const uint8_t *data, size_t n)
     return MHTTP_OK;
 }
 #endif
+
+#ifdef MHTTP_WITH_BROTLI
+static mhttp_error sink_brotli(mh_sink *k, const uint8_t *data, size_t n)
+{
+    mh_decoder *d = k->dec;
+    size_t avail_in = n;
+    const uint8_t *next_in = data;
+
+    if (d->done)
+        return MHTTP_OK;
+
+    for (;;)
+    {
+        uint8_t out[16384];
+        size_t avail_out = sizeof out;
+        uint8_t *next_out = out;
+        BrotliDecoderResult r = BrotliDecoderDecompressStream(d->br, &avail_in, &next_in, &avail_out, &next_out, NULL);
+        size_t produced = sizeof out - avail_out;
+
+        if (produced)
+        {
+            mhttp_error e = sink_emit(k, out, produced);
+            if (e)
+                return e;
+        }
+
+        if (r == BROTLI_DECODER_RESULT_SUCCESS)
+        {
+            d->done = 1;
+            return MHTTP_OK;
+        }
+
+        if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT)
+            continue;
+
+        if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT)
+            return MHTTP_OK;
+
+        return mh_fail(k->res, MHTTP_ERR_PROTOCOL, "corrupt brotli data (%s)", BrotliDecoderErrorString(BrotliDecoderGetErrorCode(d->br)));
+    }
+}
+#endif
+
+#ifdef MHTTP_WITH_ZSTD
+static mhttp_error sink_zstd(mh_sink *k, const uint8_t *data, size_t n)
+{
+    mh_decoder *d = k->dec;
+    ZSTD_inBuffer in = { data, n, 0 };
+
+    for (;;)
+    {
+        uint8_t out_buf[16384];
+        ZSTD_outBuffer out = { out_buf, sizeof out_buf, 0 };
+        size_t ret = ZSTD_decompressStream(d->zstd, &out, &in);
+
+        if (ZSTD_isError(ret))
+            return mh_fail(k->res, MHTTP_ERR_PROTOCOL, "corrupt zstd data (%s)", ZSTD_getErrorName(ret));
+
+        if (out.pos)
+        {
+            mhttp_error e = sink_emit(k, out_buf, out.pos);
+            if (e)
+                return e;
+        }
+
+        // ret == 0 means the current zstd frame is complete; keep looping if the output buffer was filled
+        d->done = (ret == 0);
+        if (in.pos == in.size && out.pos < out.size)
+            break;
+    }
+    return MHTTP_OK;
+}
+#endif
+
+static mh_decoder *decoder_new(mh_encoding enc)
+{
+    mh_decoder *d = calloc(1, sizeof *d);
+
+    if (!d)
+        return NULL;
+
+    d->enc = enc;
+
+    switch (enc)
+    {
+#ifdef MHTTP_WITH_ZLIB
+    case MH_ENC_GZIP:
+    case MH_ENC_DEFLATE:
+        // 15 + 32 accepts both zlib and gzip headers automatically
+        if (!zdecoder_init(d, 15 + 32))
+            goto fail;
+        return d;
+#endif
+#ifdef MHTTP_WITH_BROTLI
+    case MH_ENC_BR:
+        d->br = BrotliDecoderCreateInstance(NULL, NULL, NULL);
+        if (!d->br)
+            goto fail;
+        return d;
+#endif
+#ifdef MHTTP_WITH_ZSTD
+    case MH_ENC_ZSTD:
+        d->zstd = ZSTD_createDStream();
+        if (!d->zstd)
+            goto fail;
+        ZSTD_initDStream(d->zstd);
+        return d;
+#endif
+    default:
+        break;
+    }
+
+fail:
+    free(d);
+    return NULL;
+}
+
+static void decoder_free(mh_decoder *d)
+{
+    if (!d)
+        return;
+
+#ifdef MHTTP_WITH_ZLIB
+    if (d->enc == MH_ENC_GZIP || d->enc == MH_ENC_DEFLATE)
+        inflateEnd(&d->zs);
+#endif
+#ifdef MHTTP_WITH_BROTLI
+    if (d->br)
+        BrotliDecoderDestroyInstance(d->br);
+#endif
+#ifdef MHTTP_WITH_ZSTD
+    if (d->zstd)
+        ZSTD_freeDStream(d->zstd);
+#endif
+    free(d);
+}
+
+static mhttp_error sink_decode(mh_sink *k, const uint8_t *data, size_t n)
+{
+    k->dec->bytes_in += n;
+
+    switch (k->dec->enc)
+    {
+#ifdef MHTTP_WITH_ZLIB
+    case MH_ENC_GZIP:
+    case MH_ENC_DEFLATE:
+        return sink_zlib(k, data, n);
+#endif
+#ifdef MHTTP_WITH_BROTLI
+    case MH_ENC_BR:
+        return sink_brotli(k, data, n);
+#endif
+#ifdef MHTTP_WITH_ZSTD
+    case MH_ENC_ZSTD:
+        return sink_zstd(k, data, n);
+#endif
+    default:
+        return sink_emit(k, data, n);
+    }
+}
 
 static mhttp_error sink_put(mh_sink *k, const uint8_t *data, size_t n)
 {
@@ -437,17 +714,16 @@ static mhttp_error sink_put(mh_sink *k, const uint8_t *data, size_t n)
         return k->received > k->limit ? mh_fail(k->res, MHTTP_ERR_TOO_BIG, "body too large to skip") : MHTTP_OK;
     }
 
-#ifdef MHTTP_WITH_ZLIB
-    if (k->z)
-        e = sink_inflate(k, data, n);
+    if (k->dec)
+        e = sink_decode(k, data, n);
     else
-#endif
         e = sink_emit(k, data, n);
 
     if (e)
         return e;
 
     k->received += (int64_t)n;
+    k->res->raw_body_len = (uint64_t)k->received;
 
     if (req->on_progress && req->on_progress(k->received, k->total, req->on_progress_user))
         return mh_fail(k->res, MHTTP_ERR_CANCELLED, "aborted by progress callback");
@@ -560,7 +836,7 @@ static mhttp_error read_body_until_close(mh_conn *c, mh_sink *k, int stall_timeo
     }
 }
 
-static mhttp_error read_body(mh_conn *c, const mhttp_request *req, mhttp_response *res, const mh_head *h, int stall_timeout_ms, int decode)
+static mhttp_error read_body(mh_conn *c, const mhttp_request *req, mhttp_response *res, const mh_head *h, int stall_timeout_ms, mh_encoding decode)
 {
     mh_sink sink = {0};
     mhttp_error e;
@@ -571,19 +847,15 @@ static mhttp_error read_body(mh_conn *c, const mhttp_request *req, mhttp_respons
     if (!h->chunked && h->content_length > 0)
         sink.total = h->content_length;
 
-#ifdef MHTTP_WITH_ZLIB
-    if (decode)
+    if (decode != MH_ENC_NONE)
     {
-        sink.z = calloc(1, sizeof *sink.z);
-        if (!sink.z || !zdecoder_init(sink.z, 15 + 32))
-        {
-            free(sink.z);
+        sink.dec = decoder_new(decode);
+        if (!sink.dec)
             return mh_fail(res, MHTTP_ERR_NOMEM, "cannot init decompressor");
-        }
+
+        // Expose decompression flag before progress callbacks run
+        res->decompressed = 1;
     }
-#else
-    (void)decode;
-#endif
 
     if (h->chunked)
         e = read_body_chunked(c, &sink, stall_timeout_ms);
@@ -592,16 +864,17 @@ static mhttp_error read_body(mh_conn *c, const mhttp_request *req, mhttp_respons
     else
         e = read_body_until_close(c, &sink, stall_timeout_ms);
 
-#ifdef MHTTP_WITH_ZLIB
-    if (sink.z)
+    res->raw_body_len = (uint64_t)sink.received;
+    res->decompressed = (sink.dec != NULL && sink.dec->bytes_in > 0);
+
+    if (sink.dec)
     {
-        if (!e && !sink.z->zdone && sink.received > 0)
+        // An empty compressed body (0 input bytes) has no stream trailer; otherwise require clean completion
+        if (!e && !sink.dec->done && sink.dec->bytes_in > 0)
             e = mh_fail(res, MHTTP_ERR_PROTOCOL, "compressed stream truncated");
 
-        inflateEnd(&sink.z->zs);
-        free(sink.z);
+        decoder_free(sink.dec);
     }
-#endif
 
     return e;
 }
@@ -660,10 +933,12 @@ static int can_keep(const mh_conn *c, const mh_head *h, const mh_message *msg, i
 
 static void make_key(char *key, size_t size, const mh_url *url, const mh_route *r, const mhttp_request *req)
 {
-    if (r->proxy && !url->https)
-        snprintf(key, size, "proxy|%s", r->proxy->hostport); // one proxy connection serves every host
+    int proxy_tls = r->proxy && r->proxy->scheme == MH_SCHEME_HTTPS;
+
+    if (is_http_proxy(r) && !url->https)
+        snprintf(key, size, "proxy|%d|%s|%d", (int)r->proxy->scheme, r->proxy->hostport, proxy_tls && req->insecure); // one HTTP(S) proxy connection serves every plain HTTP host
     else
-        snprintf(key, size, "%d|%s|%d|%s", url->https, url->hostport, url->https && req->insecure, r->proxy ? r->proxy->hostport : "-");
+        snprintf(key, size, "%d|%s|%d|%d|%s", url->https, url->hostport, (url->https || proxy_tls) && req->insecure, r->proxy ? (int)r->proxy->scheme : 0, r->proxy ? r->proxy->hostport : "-");
 }
 
 static mhttp_error open_connection(mh_conn *c, const mh_url *url, const mh_route *route, int64_t connect_deadline)
@@ -673,8 +948,23 @@ static mhttp_error open_connection(mh_conn *c, const mh_url *url, const mh_route
     if (e)
         return e;
 
-    if (route->proxy && url->https && (e = mh_proxy_tunnel(c, url, route->proxy->userinfo)))
-        return e;
+    if (route->proxy)
+    {
+        if (route->proxy->scheme == MH_SCHEME_SOCKS5 || route->proxy->scheme == MH_SCHEME_SOCKS5H)
+        {
+            e = mh_proxy_socks5(c, url, route->proxy->userinfo, route->proxy->scheme == MH_SCHEME_SOCKS5H);
+            if (e)
+                return e;
+        }
+        else
+        {
+            if (route->proxy->scheme == MH_SCHEME_HTTPS && (e = mh_tls_start_proxy(c, route->proxy)))
+                return e;
+
+            if (url->https && (e = mh_proxy_tunnel(c, url, route->proxy->userinfo)))
+                return e;
+        }
+    }
 
     return url->https ? mh_tls_start(c, url) : MHTTP_OK;
 }
@@ -685,9 +975,16 @@ mhttp_error mh_http_exchange(const mhttp_request *req, const mh_message *msg, co
     mh_conn *c;
     mh_head head;
     mhttp_error e;
+    int64_t exchange_start = mh_now_ms();
     int fresh_only = 0, keep = 0, had_body;
 
     location[0] = 0;
+    res->raw_body_len = 0;
+    res->decompressed = 0;
+    res->http_version[0] = 0;
+    res->tls_version[0] = 0;
+    res->tls_cipher[0] = 0;
+    res->ttfb_ms = 0;
     make_key(key, sizeof key, url, route, req);
 
     for (;;)
@@ -738,6 +1035,20 @@ mhttp_error mh_http_exchange(const mhttp_request *req, const mh_message *msg, co
     if (e)
         goto done;
 
+    {
+        int64_t ttfb = mh_now_ms() - exchange_start;
+        res->ttfb_ms = ttfb > 0 ? (int)ttfb : 0;
+    }
+
+    if (c->tls.on)
+    {
+        const char *ver = mbedtls_ssl_get_version(&c->tls.ssl);
+        const char *cipher = mbedtls_ssl_get_ciphersuite(&c->tls.ssl);
+
+        snprintf(res->tls_version, sizeof res->tls_version, "%s", ver ? ver : "");
+        snprintf(res->tls_cipher, sizeof res->tls_cipher, "%s", cipher ? cipher : "");
+    }
+
     res->status = head.status;
     had_body = response_has_body(msg->method, head.status);
 
@@ -751,7 +1062,7 @@ mhttp_error mh_http_exchange(const mhttp_request *req, const mh_message *msg, co
     }
 
     if (had_body)
-        e = read_body(c, req, res, &head, stall_timeout_ms, want_decompression(req, msg) && head.compressed);
+        e = read_body(c, req, res, &head, stall_timeout_ms, want_decode_encoding(req, msg, head.encoding));
 
     if (!e)
         keep = can_keep(c, &head, msg, had_body);

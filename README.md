@@ -2,19 +2,20 @@
 
 A small, dependency-free HTTP/1.1 client library in C11 with HTTPS support, plus a curl-like command line tool.
 
-TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) and gzip/deflate decompression by [zlib](https://github.com/madler/zlib). Both are included as git submodules and built statically, so no system libraries are required.
+TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), and response decompression by [zlib](https://github.com/madler/zlib) (gzip/deflate), [Brotli](https://github.com/google/brotli) (br), and [Zstandard](https://github.com/facebook/zstd) (zstd). All dependencies are included under `external/` and built statically, so no system libraries are required.
 
 ## Features
 
 - HTTP and HTTPS (TLS 1.2 / 1.3, certificate verification)
 - `Content-Length`, chunked and read-until-close response bodies
-- Transparent gzip/deflate decompression
+- Transparent `gzip`, `deflate`, `br` (Brotli) and `zstd` (Zstandard) decompression
 - Redirects (301, 302, 303, 307, 308) with a configurable limit
 - Connect timeout, idle/stall timeout, a total timeout for the whole request and cancellation
 - Keep-alive: sessions reuse connections (including TLS) between requests
-- HTTP proxies, `CONNECT` tunnels for HTTPS, `http_proxy` / `https_proxy` / `no_proxy`
+- Proxies: `http://`, `https://` (TLS-to-proxy and TLS-in-TLS), `socks5://` and `socks5h://` with authentication, `CONNECT` tunnels, `http_proxy` / `https_proxy` / `all_proxy` / `no_proxy`
 - Basic authentication from `user:password@host` in the URL
 - Streaming responses through a callback, with progress reporting
+- Response telemetry: HTTP version, TLS version/cipher, TTFB, wire vs. decompressed body size
 - System CA store on Linux, Android and Windows, or a custom CA bundle
 
 ## Building
@@ -36,10 +37,12 @@ python -m pip install jinja2 jsonschema
 
 CMake options:
 
-| Option            | Default | Description                              |
-|-------------------|---------|------------------------------------------|
-| `MHTTP_WITH_ZLIB` | `ON`    | Enable gzip/deflate response decompression |
-| `MHTTP_BUILD_CLI` | `ON`    | Build the `mhttp-cli` command line tool  |
+| Option              | Default | Description                                |
+|---------------------|---------|--------------------------------------------|
+| `MHTTP_WITH_ZLIB`   | `ON`    | Enable gzip/deflate response decompression |
+| `MHTTP_WITH_BROTLI` | `ON`    | Enable Brotli (`br`) response decompression|
+| `MHTTP_WITH_ZSTD`   | `ON`    | Enable Zstandard (`zstd`) decompression    |
+| `MHTTP_BUILD_CLI`   | `ON`    | Build the `mhttp-cli` command line tool    |
 
 ## Command line tool
 
@@ -47,24 +50,30 @@ CMake options:
 Usage: mhttp-cli [options] URL
 
 Options:
-  -X METHOD       HTTP method (GET, POST, PUT, DELETE, etc.)
-  -H "N: V"       Extra HTTP header (can be repeated)
-  -d DATA         Request body data (sets default method to POST)
-  -o FILE         Write response body to FILE
-  -O              Save to a file using the remote file name (from
-                  Content-Disposition or the URL path); cannot be
-                  combined with -o or -C
-  -C              Resume/continue a partially downloaded FILE (requires -o)
-  --stdout        Never auto-save, always print the body to stdout
-  -L              Follow HTTP redirects
-  -k, --insecure  Do not verify TLS certificates (at your own risk)
-  -i              Include HTTP response headers in output
-  -s              Do not show the download progress bar
-  --cacert FILE   Path to CA bundle file
-  -m SEC          Idle/stall timeout in seconds (0 = no limit, default: 30)
-  --max-time SEC  Limit for the whole transfer in seconds (0 = no limit)
-  -x, --proxy URL HTTP proxy, e.g. http://user:pass@host:3128 ("" = no proxy);
-                  http_proxy, https_proxy and no_proxy are used by default
+  -X METHOD        HTTP method (GET, POST, PUT, DELETE, etc.)
+  -I, --head       Fetch HTTP headers only (same as -X HEAD -i)
+  -H "N: V"        Extra HTTP header (can be repeated, max 32)
+  -d DATA          Request body data (sets default method to POST)
+  -o FILE          Write response body to FILE
+  -O               Save to a file using the remote file name (from
+                   Content-Disposition or the URL path); cannot be
+                   combined with -o or -C
+  -C               Resume/continue a partially downloaded FILE (requires -o)
+  --stdout         Never auto-save, always print the body to stdout
+  -L               Follow HTTP redirects
+  -k, --insecure   Do not verify TLS certificates (at your own risk)
+  -i               Include HTTP response headers in output
+  -s               Do not show the download progress bar
+  -v, --verbose    Show connection, TLS and transfer details during download
+  --no-decompress  Ask for identity encoding and do not decompress responses
+  --cacert FILE    Path to CA bundle file
+  -m SEC           Idle/stall timeout in seconds (0 = no limit, default: 30)
+  --max-time SEC   Limit for the whole transfer in seconds (0 = no limit)
+  -x, --proxy URL  Proxy URL: http://, https://, socks5:// or socks5h://
+                   (e.g. socks5h://user:pass@host:1080, "" = no proxy);
+                   http_proxy, https_proxy, all_proxy and no_proxy are used by default
+  -h, --help       Show this help text and exit
+  -V, --version    Show version and library details and exit
 ```
 
 If the URL is a direct link to a file and stdout is a terminal, the file is saved automatically (like `-O`). Use `--stdout` to print it instead. Press Ctrl+C to interrupt a download; the partial file is kept and can be resumed with `-C`.
@@ -75,14 +84,17 @@ Examples:
 # Print a page
 mhttp-cli https://example.com
 
-# Download a file, following redirects
-mhttp-cli -L -O https://example.com/archive.zip
+# Fetch response headers only
+mhttp-cli -I https://example.com
+
+# Download a file with verbose TLS/TTFB/compression info, following redirects
+mhttp-cli -v -L -O https://example.com/archive.zip
 
 # Resume an interrupted download
 mhttp-cli -L -C -o archive.zip https://example.com/archive.zip
 
-# Through a proxy, with a limit of 60 seconds for the whole download
-mhttp-cli -x http://proxy.example:3128 --max-time 60 -L -O https://example.com/archive.zip
+# Through a SOCKS5h proxy (remote DNS), with a 60-second total limit
+mhttp-cli -x socks5h://user:pass@proxy.example:1080 --max-time 60 -L -O https://example.com/archive.zip
 
 # POST JSON
 mhttp-cli -H "Content-Type: application/json" -d '{"name":"test"}' https://example.com/api
@@ -143,9 +155,9 @@ mhttp_error e = mhttp_perform(&req, &res);
 mhttp_response_free(&res);
 ```
 
-`res.effective_url` holds the URL of the last request after redirects.
+`res.effective_url` holds the URL of the last request after redirects. After `mhttp_perform()`, `res` also exposes transfer telemetry: `res.http_version`, `res.tls_version`, `res.tls_cipher`, `res.ttfb_ms`, `res.raw_body_len` (wire bytes received before decompression), and `res.decompressed`.
 
-`mhttp_request_init` sets sensible defaults: 10 s timeout, up to 5 redirects (redirects are disabled until `follow_redirects` is set), 64 MiB response size limit, and decompression enabled.
+`mhttp_request_init` sets sensible defaults: 10 s timeout, up to 5 redirects (redirects are disabled until `follow_redirects` is set), 64 MiB response size limit, and decompression enabled (`req.accept_decompression = MHTTP_DECOMPRESS_ALL`, configurable via `MHTTP_DECOMPRESS_NONE`, `MHTTP_DECOMPRESS_GZIP`, `MHTTP_DECOMPRESS_DEFLATE`, `MHTTP_DECOMPRESS_BR`, `MHTTP_DECOMPRESS_ZSTD`).
 
 ### Streaming to a file
 
@@ -200,9 +212,14 @@ A session keeps up to 8 idle connections for 30 seconds each. A connection that 
 
 ```c
 req.proxy = "http://user:password@proxy.example:3128";
+// or "https://proxy.example:443"
+// or "socks5://user:password@proxy.example:1080"
+// or "socks5h://user:password@proxy.example:1080"
 ```
 
-`http://` requests are sent to the proxy in absolute form, `https://` requests go through a `CONNECT` tunnel and are still verified against the real server certificate. `req.proxy = ""` never uses a proxy. With `req.proxy_from_env = 1` and `req.proxy == NULL`, the `http_proxy`, `https_proxy` (or `all_proxy`) and `no_proxy` environment variables are used. `http_proxy` is only read in lower case, because `HTTP_PROXY` can be set by web servers from a client header. An explicit `req.proxy` is not subject to `no_proxy`. Proxies reached over `https://` and SOCKS proxies are not supported, and there is never a silent fallback to a direct connection.
+- `http://` and `https://` proxies: `http://` targets are sent to the proxy in absolute form (over plain TCP or TLS to the proxy), while `https://` targets go through a `CONNECT` tunnel and are verified against the real server certificate (using TLS-in-TLS for `https://` proxies).
+- `socks5://` and `socks5h://` proxies: establish a SOCKS5 tunnel (RFC 1928, with optional RFC 1929 username/password auth). `socks5://` resolves the target hostname locally; `socks5h://` forwards the hostname to the proxy for remote DNS resolution.
+- `req.proxy = ""` never uses a proxy. With `req.proxy_from_env = 1` and `req.proxy == NULL`, the `http_proxy`, `https_proxy` (or `all_proxy`) and `no_proxy` environment variables are used. `http_proxy` is only read in lower case, because `HTTP_PROXY` can be set by web servers from a client header. An explicit `req.proxy` is not subject to `no_proxy`, and there is never a silent fallback to a direct connection.
 
 ### Errors
 
@@ -239,7 +256,7 @@ mHTTP can be used from any number of threads:
 - `mhttp_global_init()` and `mhttp_global_cleanup()` are counted and may be called from several threads. Every successful init needs one cleanup, and the library is shut down by the last one.
 - CA certificates can be replaced while requests are running (`mhttp_set_ca_file()`, `mhttp_set_ca_pem()`, `mhttp_load_system_ca()`, `mhttp_ca_update()`). Requests that are already running keep the bundle they started with.
 
-Not allowed: calling `mhttp_global_cleanup()` (the last one) or `mhttp_session_free()` while a request that uses it is still running, and sharing one request or response between threads. `mhttp_tls_version()`, `mhttp_zlib_version()` and `mhttp_ca_system_source()` return a string that stays valid until the next call in the same thread. Callbacks (`on_data`, `on_progress`, `is_cancelled`) run in the thread that called `mhttp_perform()`.
+Not allowed: calling `mhttp_global_cleanup()` (the last one) or `mhttp_session_free()` while a request that uses it is still running, and sharing one request or response between threads. `mhttp_tls_version()`, `mhttp_zlib_version()`, `mhttp_brotli_version()`, `mhttp_zstd_version()` and `mhttp_ca_system_source()` return a string that stays valid until the next call in the same thread. Callbacks (`on_data`, `on_progress`, `is_cancelled`) run in the thread that called `mhttp_perform()`.
 
 On Linux the library needs pthreads, which CMake links automatically. Mbed TLS is built with its threading support switched on (`src/mbedtls_config/`), using mHTTP's own mutexes, so this works on Windows as well. A project that adds mHTTP with `add_subdirectory` should not set its own `MBEDTLS_USER_CONFIG_FILE` for the bundled Mbed TLS.
 

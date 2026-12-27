@@ -16,11 +16,11 @@ void mh_url_free(mh_url *u)
 
 static int hex_val(int c)
 {
-    if (c >= '0' && c <= '9') 
+    if (c >= '0' && c <= '9')
         return c - '0';
-    if (c >= 'a' && c <= 'f') 
+    if (c >= 'a' && c <= 'f')
         return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') 
+    if (c >= 'A' && c <= 'F')
         return c - 'A' + 10;
     return -1;
 }
@@ -71,7 +71,7 @@ static const char *parse_userinfo(const char *p, const char *end, mh_url *u, mht
     return at + 1;
 }
 
-// Characters that must never appear in a host name: they would allow request/header injection or change the meaning of the authority 
+// Characters that must never appear in a host name: they would allow request/header injection or change the meaning of the authority
 static int bad_host_char(unsigned char c)
 {
     return c <= 0x20 || c >= 0x7f || strchr("\"#%/<>?@[\\]^`{|}", c) != NULL;
@@ -82,13 +82,13 @@ static mhttp_error parse_host(const char **pp, const char *end, mh_url *u, int *
     const char *p = *pp;
     size_t len;
 
-    if (*p == '[') 
+    if (*p == '[')
     {
         const char *close = memchr(p, ']', (size_t)(end - p));
-        if (!close) 
+        if (!close)
             return mh_fail(res, MHTTP_ERR_URL, "bad IPv6 literal");
         len = (size_t)(close - p - 1);
-        if (len == 0 || len >= sizeof u->host) 
+        if (len == 0 || len >= sizeof u->host)
             return mh_fail(res, MHTTP_ERR_URL, "bad host");
         for (size_t i = 0; i < len; i++)
         {
@@ -99,13 +99,13 @@ static mhttp_error parse_host(const char **pp, const char *end, mh_url *u, int *
         memcpy(u->host, p + 1, len);
         *pp = close + 1;
         *ipv6 = 1;
-    } 
-    else 
+    }
+    else
     {
         const char *colon = memchr(p, ':', (size_t)(end - p));
         const char *host_end = colon ? colon : end;
         len = (size_t)(host_end - p);
-        if (len == 0 || len >= sizeof u->host) 
+        if (len == 0 || len >= sizeof u->host)
             return mh_fail(res, MHTTP_ERR_URL, "bad host");
         for (size_t i = 0; i < len; i++)
             if (bad_host_char((unsigned char)p[i]))
@@ -198,7 +198,7 @@ static mhttp_error parse_path(const char *rest, mh_url *u, mhttp_response *res)
     return MHTTP_OK;
 }
 
-mhttp_error mh_url_parse(const char *s, mh_url *u, mhttp_response *res)
+static mhttp_error parse_url_common(const char *s, int allow_proxy_schemes, mh_url *u, mhttp_response *res)
 {
     const char *p, *authority_end;
     int default_port, ipv6 = 0;
@@ -206,18 +206,32 @@ mhttp_error mh_url_parse(const char *s, mh_url *u, mhttp_response *res)
 
     memset(u, 0, sizeof *u);
 
-    if (mh_ci_ncmp(s, "https://", 8) == 0) 
+    if (mh_ci_ncmp(s, "https://", 8) == 0)
     {
+        u->scheme = MH_SCHEME_HTTPS;
         u->https = 1;
         p = s + 8;
         default_port = 443;
-    } 
-    else if (mh_ci_ncmp(s, "http://", 7) == 0) 
+    }
+    else if (mh_ci_ncmp(s, "http://", 7) == 0)
     {
+        u->scheme = MH_SCHEME_HTTP;
         p = s + 7;
         default_port = 80;
-    } 
-    else 
+    }
+    else if (allow_proxy_schemes && mh_ci_ncmp(s, "socks5h://", 10) == 0)
+    {
+        u->scheme = MH_SCHEME_SOCKS5H;
+        p = s + 10;
+        default_port = 1080;
+    }
+    else if (allow_proxy_schemes && mh_ci_ncmp(s, "socks5://", 9) == 0)
+    {
+        u->scheme = MH_SCHEME_SOCKS5;
+        p = s + 9;
+        default_port = 1080;
+    }
+    else
     {
         return mh_fail(res, MHTTP_ERR_URL, "unsupported URL scheme");
     }
@@ -228,15 +242,24 @@ mhttp_error mh_url_parse(const char *s, mh_url *u, mhttp_response *res)
     if (e)
         return e;
 
-    if ((e = parse_host(&p, authority_end, u, &ipv6, res))) 
+    if ((e = parse_host(&p, authority_end, u, &ipv6, res)))
         return e;
-    
-    if ((e = parse_port(p, authority_end, u, res)))         
+    if ((e = parse_port(p, authority_end, u, res)))
         return e;
 
     format_hostport(u, default_port, ipv6);
 
     return parse_path(authority_end, u, res);
+}
+
+mhttp_error mh_url_parse(const char *s, mh_url *u, mhttp_response *res)
+{
+    return parse_url_common(s, 0, u, res);
+}
+
+mhttp_error mh_url_parse_proxy(const char *s, mh_url *u, mhttp_response *res)
+{
+    return parse_url_common(s, 1, u, res);
 }
 
 // RFC 3986 5.2.4: removes "." and ".." segments from the path part of "p" (everything before '?'), keeping the query string intact

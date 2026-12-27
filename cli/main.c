@@ -14,6 +14,24 @@
 #include <string.h>
 #include <sys/stat.h>
 
+static int str_ieq(const char *a, const char *b)
+{
+    while (*a && *b)
+    {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb)
+            return 0;
+    }
+
+    return *a == *b;
+}
+
 // ftell() returns long, which is only 32 bits on Windows
 static int64_t file_size64(const char *path)
 {
@@ -42,6 +60,7 @@ static int run(const cli_options *user_opts)
     int save_to_file;
     int show_progress;
     int auto_mode = 0;
+    int is_head;
     int exit_code = 0;
 
     memset(&req, 0, sizeof req);
@@ -66,7 +85,10 @@ static int run(const cli_options *user_opts)
         return 2;
     }
 
-    if (!local.out_file && !local.auto_save && !local.resume && !local.force_stdout && ISATTY(FILENO(stdout)))
+    is_head = (local.method && str_ieq(local.method, "HEAD"));
+
+    // HEAD responses carry no body, so never auto-switch into file download mode
+    if (!is_head && !local.out_file && !local.auto_save && !local.resume && !local.force_stdout && ISATTY(FILENO(stdout)))
     {
         auto_mode = 1;
 
@@ -81,6 +103,8 @@ static int run(const cli_options *user_opts)
 
     tc.use_color = term_supports_color();
     tc.term_width = term_width();
+    tc.verbose = opts->verbose && !opts->silent;
+    tc.show_headers = opts->show_headers;
     tc.res = &res;
     tc.url = opts->url;
 
@@ -188,6 +212,22 @@ static int run(const cli_options *user_opts)
     if (show_progress && tc.started && ISATTY(FILENO(stderr)))
         fputc('\n', stderr);
 
+    if (tc.verbose && !tc.verbose_printed && res.status > 0)
+        cli_print_verbose_info(&tc);
+
+    // Emit headers/body before the final status line unless streaming already printed headers
+    if (res.headers && opts->show_headers && !tc.headers_printed)
+    {
+        fputs(res.headers, stdout);
+        tc.headers_printed = 1;
+    }
+
+    if (!save_to_file && res.body)
+        fwrite(res.body, 1, res.body_len, stdout);
+
+    if (tc.headers_printed || (!save_to_file && res.body))
+        fflush(stdout);
+
     if (err == MHTTP_ERR_CANCELLED)
     {
         if (!opts->silent)
@@ -247,29 +287,50 @@ static int run(const cli_options *user_opts)
     {
         int64_t total_bytes = tc.resume_offset + tc.session_bytes;
         int64_t elapsed_ms = tc.started ? (now_ms() - tc.start_ms) : 0;
-        double avg_speed = elapsed_ms > 0 ? (double)tc.session_bytes * 1000.0 / (double)elapsed_ms : 0.0;
+        double avg_speed = tc.started ? (double)tc.session_bytes * 1000.0 / (double)(elapsed_ms > 0 ? elapsed_ms : 1) : 0.0;
         char total_str[32], avg_str[32], time_str[32];
+        const char *done_target = tc.out_path ? tc.out_path : (is_head ? "(HEAD request, no body)" : "(empty response, nothing saved)");
 
         format_size(total_bytes, total_str, sizeof total_str);
         format_speed(avg_speed, avg_str, sizeof avg_str);
         format_duration(elapsed_ms / 1000, time_str, sizeof time_str);
 
         if (tc.use_color)
-            fprintf(stderr, C_GREEN "\xE2\x9C\x94 Done" C_RESET " \xE2\x80\x94 %s", tc.out_path ? tc.out_path : "(empty response, nothing saved)");
+            fprintf(stderr, C_GREEN "\xE2\x9C\x94 Done" C_RESET " \xE2\x80\x94 %s", done_target);
         else
-            fprintf(stderr, "Done - %s", tc.out_path ? tc.out_path : "(empty response, nothing saved)");
+            fprintf(stderr, "Done - %s", done_target);
 
         if (tc.started)
-            fprintf(stderr, " (%s in %s, avg %s)\n", total_str, time_str, avg_str);
+        {
+            fprintf(stderr, " (%s in %s, avg %s", total_str, time_str, avg_str);
+
+            if (opts->verbose && res.decompressed && res.raw_body_len > 0 && tc.session_bytes > 0)
+            {
+                char enc[32] = "";
+                char wire_str[32];
+
+                if (mhttp_response_header(&res, "Content-Encoding", enc, sizeof enc) <= 0 || !enc[0])
+                    snprintf(enc, sizeof enc, "compressed");
+
+                format_size((int64_t)res.raw_body_len, wire_str, sizeof wire_str);
+                if (res.raw_body_len < (uint64_t)tc.session_bytes)
+                {
+                    double saved_pct = 100.0 * (1.0 - (double)res.raw_body_len / (double)tc.session_bytes);
+                    fprintf(stderr, "; %s: %s wire, %.1f%% saved", enc, wire_str, saved_pct);
+                }
+                else
+                {
+                    fprintf(stderr, "; %s: %s wire", enc, wire_str);
+                }
+            }
+
+            fprintf(stderr, ")\n");
+        }
         else
+        {
             fputc('\n', stderr);
+        }
     }
-
-    if (res.headers && opts->show_headers)
-        fputs(res.headers, stdout);
-
-    if (!save_to_file && res.body)
-        fwrite(res.body, 1, res.body_len, stdout);
 
     free(tc.auto_out_path);
     mhttp_response_free(&res);
@@ -287,6 +348,9 @@ int main(int argc, char **argv)
     int pa = parse_args(argc, argv, &opts);
     if (pa != 0)
     {
+        if (pa > 0)
+            return 0;
+
         // -2: the error was already reported, no need for the full usage text
         if (pa != -2)
             print_usage();

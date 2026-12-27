@@ -8,7 +8,7 @@
 
 #define MAX_HEADERS 32
 
-typedef struct 
+typedef struct
 {
     const char *url;
     const char *out_file;
@@ -21,14 +21,17 @@ typedef struct
     int follow_redirects;
     int show_headers;
     int silent;
+    int verbose;
     int resume;
     int auto_save;
     int force_stdout;
+    int no_decompress;
     int timeout_sec;
     int max_time_sec;
     const char *proxy;
 } cli_options;
 
+void print_version(void);
 void print_usage(void);
 
 int parse_args(int argc, char **argv, cli_options *opts);

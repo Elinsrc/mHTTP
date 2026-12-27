@@ -5,3 +5,11 @@
 [submodule "external/zlib"]
 	path = external/zlib
 	url = https://github.com/madler/zlib
+[submodule "external/brotli"]
+	path = external/brotli
+	url = https://github.com/google/brotli
+	branch = v1.2
+[submodule "external/zstd"]
+	path = external/zstd
+	url = https://github.com/meta/zstd
+	branch = release

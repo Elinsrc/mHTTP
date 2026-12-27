@@ -13,21 +13,26 @@
 
 struct mh_ca;
 
+typedef struct
+{
+    int on;
+    int init;
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config  conf;
+    struct mh_ca *ca; // CA bundle the TLS configuration points into
+} mh_tls_ctx;
+
 typedef struct 
 {
     mh_sock sock;
-    int tls_on;
-    int tls_init;
+    mh_tls_ctx tls;       // TLS session with the origin server
+    mh_tls_ctx proxy_tls; // outer TLS session with an https:// proxy
 
     const mhttp_request *req;
     mhttp_response *res;
     int64_t deadline;
     int64_t hard_deadline; // total request deadline, never exceeded by any wait
     uint64_t rx_bytes; // bytes received since the connection was bound to a request
-
-    mbedtls_ssl_context ssl;
-    mbedtls_ssl_config  conf;
-    struct mh_ca *ca; // CA bundle the TLS configuration points into
 
     uint8_t rbuf[16384];
     size_t rpos, rlen;
@@ -45,6 +50,9 @@ int mh_conn_is_stale(mh_conn *c);
 
 mhttp_error mh_conn_connect(mh_conn *c, const mh_url *u, int64_t deadline);
 mhttp_error mh_conn_wait(mh_conn *c, int for_write, int64_t deadline);
+
+// Resolves host to a raw 4-byte IPv4 or 16-byte IPv6 address (numeric_only skips DNS)
+mhttp_error mh_conn_resolve_ip(const char *host, int numeric_only, uint8_t *addr, size_t *addr_len);
 
 void mh_conn_set_deadline(mh_conn *c, int64_t deadline);
 

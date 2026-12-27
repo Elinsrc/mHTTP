@@ -9,7 +9,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef _WIN32
+#include <netinet/in.h>
+#endif
+
 #define WAIT_SLICE_MS 100
+
+static mh_tls_ctx *active_tls(mh_conn *c)
+{
+    if (c->tls.on)
+        return &c->tls;
+    if (c->proxy_tls.on)
+        return &c->proxy_tls;
+    return NULL;
+}
 
 mh_conn *mh_conn_new(const mhttp_request *req, mhttp_response *res, int64_t deadline, int64_t hard_deadline)
 {
@@ -39,7 +52,10 @@ int mh_conn_is_stale(mh_conn *c)
     if (c->sock == MH_INVALID_SOCK || c->reof || c->rpos < c->rlen)
         return 1;
 
-    if (c->tls_on && mbedtls_ssl_get_bytes_avail(&c->ssl) > 0)
+    if (c->tls.on && mbedtls_ssl_get_bytes_avail(&c->tls.ssl) > 0)
+        return 1;
+
+    if (c->proxy_tls.on && mbedtls_ssl_get_bytes_avail(&c->proxy_tls.ssl) > 0)
         return 1;
 
     // An idle connection has nothing to say. If it is readable, the peer closed it (or sent something we do not expect)
@@ -189,16 +205,56 @@ mhttp_error mh_conn_connect(mh_conn *c, const mh_url *u, int64_t deadline)
     return mh_fail(c->res, MHTTP_ERR_CONNECT, "connect to %s:%d failed (err %d)", u->host, u->port, sys_err);
 }
 
+mhttp_error mh_conn_resolve_ip(const char *host, int numeric_only, uint8_t *addr, size_t *addr_len)
+{
+    struct addrinfo hints, *list = NULL;
+    mhttp_error res = MHTTP_ERR_DNS;
+
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (numeric_only)
+        hints.ai_flags = AI_NUMERICHOST;
+
+    if (getaddrinfo(host, NULL, &hints, &list) != 0 || !list)
+        return MHTTP_ERR_DNS;
+
+    for (const struct addrinfo *ai = list; ai; ai = ai->ai_next)
+    {
+        if (ai->ai_family == AF_INET)
+        {
+            const struct sockaddr_in *sa = (const struct sockaddr_in *)ai->ai_addr;
+            memcpy(addr, &sa->sin_addr, 4);
+            *addr_len = 4;
+            res = MHTTP_OK;
+            break;
+        }
+        if (ai->ai_family == AF_INET6)
+        {
+            const struct sockaddr_in6 *sa = (const struct sockaddr_in6 *)ai->ai_addr;
+            memcpy(addr, &sa->sin6_addr, 16);
+            *addr_len = 16;
+            res = MHTTP_OK;
+            break;
+        }
+    }
+
+    freeaddrinfo(list);
+    return res;
+}
+
 mhttp_error mh_conn_write(mh_conn *c, const uint8_t *p, size_t n)
 {
+    mh_tls_ctx *tls = active_tls(c);
+
     while (n)
     {
         int sent;
         size_t chunk = n > INT_MAX ? INT_MAX : n;
 
-        if (c->tls_on)
+        if (tls)
         {
-            int ret = mbedtls_ssl_write(&c->ssl, p, chunk);
+            int ret = mbedtls_ssl_write(&tls->ssl, p, chunk);
 
             if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)
             {
@@ -241,6 +297,8 @@ mhttp_error mh_conn_write(mh_conn *c, const uint8_t *p, size_t n)
 
 mhttp_error mh_conn_read(mh_conn *c, uint8_t *buf, size_t n, size_t *got)
 {
+    mh_tls_ctx *tls = active_tls(c);
+
     *got = 0;
     if (n > INT_MAX)
         n = INT_MAX;
@@ -249,9 +307,9 @@ mhttp_error mh_conn_read(mh_conn *c, uint8_t *buf, size_t n, size_t *got)
     {
         mhttp_error e;
 
-        if (c->tls_on)
+        if (tls)
         {
-            int ret = mbedtls_ssl_read(&c->ssl, buf, n);
+            int ret = mbedtls_ssl_read(&tls->ssl, buf, n);
 
             if (ret > 0)
             {

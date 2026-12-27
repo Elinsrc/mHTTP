@@ -18,9 +18,13 @@ configure_file(
 )
 
 option(MHTTP_WITH_ZLIB "Enable gzip/deflate response decompression" ON)
+option(MHTTP_WITH_BROTLI "Enable Brotli (br) response decompression"  ON)
+option(MHTTP_WITH_ZSTD "Enable Zstandard (zstd) response decompression" ON)
 option(MHTTP_BUILD_CLI "Build the mHTTP command line tool" ON)
 
 message(STATUS "mHTTP: zlib decompression: ${MHTTP_WITH_ZLIB}")
+message(STATUS "mHTTP: brotli decompression: ${MHTTP_WITH_BROTLI}")
+message(STATUS "mHTTP: zstd decompression: ${MHTTP_WITH_ZSTD}")
 message(STATUS "mHTTP: build CLI: ${MHTTP_BUILD_CLI}")
 
 set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
@@ -81,6 +85,34 @@ if(MHTTP_WITH_ZLIB)
     endif()
 
     target_compile_definitions(mhttp PRIVATE MHTTP_WITH_ZLIB)
+endif()
+
+if(MHTTP_WITH_BROTLI)
+    set(BROTLI_DISABLE_TESTS ON CACHE BOOL "" FORCE)
+    set(BROTLI_BUNDLED_MODE ON CACHE BOOL "" FORCE)
+    add_subdirectory(external/brotli)
+
+    if(TARGET brotlidec-static)
+        target_link_libraries(mhttp PRIVATE brotlidec-static)
+    elseif(TARGET brotlidec)
+        target_link_libraries(mhttp PRIVATE brotlidec)
+    endif()
+
+    target_include_directories(mhttp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/external/brotli/c/include")
+    target_compile_definitions(mhttp PRIVATE MHTTP_WITH_BROTLI)
+endif()
+
+if(MHTTP_WITH_ZSTD)
+    set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+    set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)
+    add_subdirectory(external/zstd/build/cmake)
+
+    target_link_libraries(mhttp PRIVATE libzstd_static)
+    target_include_directories(mhttp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/external/zstd/lib")
+    target_compile_definitions(mhttp PRIVATE MHTTP_WITH_ZSTD)
 endif()
 
 if(MHTTP_BUILD_CLI)

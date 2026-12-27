@@ -13,12 +13,21 @@
 #define MH_LOCATION_MAX 2048
 #define MH_DEFAULT_USER_AGENT "mHTTP/r" MHTTP_GIT_COMMIT_COUNT "-" MHTTP_GIT_COMMIT" (" MHTTP_GIT_BRANCH ")"
 
+typedef enum
+{
+    MH_ENC_NONE = 0,
+    MH_ENC_GZIP,
+    MH_ENC_DEFLATE,
+    MH_ENC_BR,
+    MH_ENC_ZSTD
+} mh_encoding;
+
 typedef struct
 {
     int status;
     int64_t content_length;
     int chunked;
-    int compressed;
+    mh_encoding encoding;
     int keepalive; // HTTP/1.1 response without "Connection: close"
     char location[MH_LOCATION_MAX];
 } mh_head;

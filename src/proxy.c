@@ -109,14 +109,14 @@ mhttp_error mh_proxy_select(const mhttp_request *req, const mh_url *target, mh_u
     if (!spec || !*spec)
         return MHTTP_OK;
 
-    if (mh_ci_ncmp(spec, "https://", 8) == 0)
-        return mh_fail(res, MHTTP_ERR_URL, "https proxies are not supported: %s", spec);
-
-    if (strstr(spec, "://") && mh_ci_ncmp(spec, "http://", 7) != 0)
-        return mh_fail(res, MHTTP_ERR_URL, "unsupported proxy scheme: %s", spec);
-
     if (strstr(spec, "://"))
     {
+        if (mh_ci_ncmp(spec, "http://", 7) != 0 &&
+            mh_ci_ncmp(spec, "https://", 8) != 0 &&
+            mh_ci_ncmp(spec, "socks5://", 9) != 0 &&
+            mh_ci_ncmp(spec, "socks5h://", 10) != 0)
+            return mh_fail(res, MHTTP_ERR_URL, "unsupported proxy scheme: %s", spec);
+
         full = mh_strdup(spec);
     }
     else
@@ -129,7 +129,7 @@ mhttp_error mh_proxy_select(const mhttp_request *req, const mh_url *target, mh_u
     if (!full)
         return mh_fail(res, MHTTP_ERR_NOMEM, "out of memory");
 
-    e = mh_url_parse(full, proxy, res);
+    e = mh_url_parse_proxy(full, proxy, res);
     free(full);
 
     if (e)
@@ -210,6 +210,180 @@ mhttp_error mh_proxy_tunnel(mh_conn *c, const mh_url *target, const char *proxy_
     // Whatever follows now belongs to the TLS handshake, which reads the socket directly
     if (c->rpos != c->rlen)
         return mh_fail(c->res, MHTTP_ERR_PROTOCOL, "unexpected data from proxy after CONNECT");
+
+    return MHTTP_OK;
+}
+
+static mhttp_error read_exact(mh_conn *c, uint8_t *dst, size_t len)
+{
+    while (len)
+    {
+        const uint8_t *p;
+        size_t n;
+        mhttp_error e = mh_conn_read_buffered(c, &p, &n, len);
+
+        if (e)
+            return e;
+        if (!n)
+            return mh_fail(c->res, MHTTP_ERR_CONNECT, "socks5 proxy closed connection");
+
+        memcpy(dst, p, n);
+        dst += n;
+        len -= n;
+    }
+    return MHTTP_OK;
+}
+
+static mhttp_error socks5_auth(mh_conn *c, const char *userinfo)
+{
+    uint8_t buf[520];
+    uint8_t rep[2];
+    const char *colon;
+    size_t ulen, plen, pos = 0;
+    mhttp_error e;
+
+    if (!userinfo || !*userinfo)
+        return mh_fail(c->res, MHTTP_ERR_CONNECT, "socks5 proxy requires authentication");
+
+    colon = strchr(userinfo, ':');
+    ulen = colon ? (size_t)(colon - userinfo) : strlen(userinfo);
+    plen = colon ? strlen(colon + 1) : 0;
+
+    if (ulen > 255 || plen > 255)
+        return mh_fail(c->res, MHTTP_ERR_PARAM, "socks5 credentials too long");
+
+    // RFC 1929 username/password subnegotiation
+    buf[pos++] = 0x01;
+    buf[pos++] = (uint8_t)ulen;
+    memcpy(buf + pos, userinfo, ulen);
+    pos += ulen;
+    buf[pos++] = (uint8_t)plen;
+    memcpy(buf + pos, colon ? colon + 1 : "", plen);
+    pos += plen;
+
+    if ((e = mh_conn_write(c, buf, pos)))
+        return e;
+
+    if ((e = read_exact(c, rep, sizeof rep)))
+        return e;
+
+    if (rep[0] != 0x01 || rep[1] != 0x00)
+        return mh_fail(c->res, MHTTP_ERR_CONNECT, "socks5 authentication rejected");
+
+    return MHTTP_OK;
+}
+
+mhttp_error mh_proxy_socks5(mh_conn *c, const mh_url *target, const char *proxy_userinfo, int remote_dns)
+{
+    uint8_t buf[520];
+    uint8_t hdr[4];
+    uint8_t ip[16];
+    size_t ip_len = 0, pos = 0;
+    int has_auth = proxy_userinfo && *proxy_userinfo;
+    mhttp_error e;
+
+    // Method greeting: VER=5, NMETHODS, [NO AUTH, USERNAME/PASSWORD]
+    buf[pos++] = 0x05;
+    if (has_auth)
+    {
+        buf[pos++] = 0x02;
+        buf[pos++] = 0x00;
+        buf[pos++] = 0x02;
+    }
+    else
+    {
+        buf[pos++] = 0x01;
+        buf[pos++] = 0x00;
+    }
+
+    if ((e = mh_conn_write(c, buf, pos)))
+        return e;
+
+    if ((e = read_exact(c, hdr, 2)))
+        return e;
+
+    if (hdr[0] != 0x05 || hdr[1] == 0xff)
+        return mh_fail(c->res, MHTTP_ERR_CONNECT, "socks5 auth negotiation failed");
+
+    if (hdr[1] == 0x02)
+    {
+        if ((e = socks5_auth(c, proxy_userinfo)))
+            return e;
+    }
+    else if (hdr[1] != 0x00)
+    {
+        return mh_fail(c->res, MHTTP_ERR_CONNECT, "socks5 unsupported auth method %u", hdr[1]);
+    }
+
+    // CONNECT request: VER=5, CMD=1 (CONNECT), RSV=0, ATYP, DST.ADDR, DST.PORT
+    pos = 0;
+    buf[pos++] = 0x05;
+    buf[pos++] = 0x01;
+    buf[pos++] = 0x00;
+
+    if (mh_conn_resolve_ip(target->host, 1, ip, &ip_len) == MHTTP_OK)
+    {
+        buf[pos++] = (ip_len == 4) ? 0x01 : 0x04;
+        memcpy(buf + pos, ip, ip_len);
+        pos += ip_len;
+    }
+    else if (remote_dns)
+    {
+        size_t hlen = strlen(target->host);
+        if (hlen == 0 || hlen > 255)
+            return mh_fail(c->res, MHTTP_ERR_URL, "hostname too long for socks5h");
+        buf[pos++] = 0x03;
+        buf[pos++] = (uint8_t)hlen;
+        memcpy(buf + pos, target->host, hlen);
+        pos += hlen;
+    }
+    else
+    {
+        if (mh_conn_resolve_ip(target->host, 0, ip, &ip_len) != MHTTP_OK)
+            return mh_fail(c->res, MHTTP_ERR_DNS, "cannot resolve host '%s'", target->host);
+        buf[pos++] = (ip_len == 4) ? 0x01 : 0x04;
+        memcpy(buf + pos, ip, ip_len);
+        pos += ip_len;
+    }
+
+    buf[pos++] = (uint8_t)(target->port >> 8);
+    buf[pos++] = (uint8_t)(target->port & 0xff);
+
+    if ((e = mh_conn_write(c, buf, pos)))
+        return e;
+
+    if ((e = read_exact(c, hdr, 4)))
+        return e;
+
+    if (hdr[0] != 0x05)
+        return mh_fail(c->res, MHTTP_ERR_PROTOCOL, "bad socks5 reply");
+
+    if (hdr[1] != 0x00)
+        return mh_fail(c->res, MHTTP_ERR_CONNECT, "socks5 connect failed (code %u)", hdr[1]);
+
+    // Consume BND.ADDR + BND.PORT so nothing remains buffered before TLS/HTTP starts
+    if (hdr[3] == 0x01)
+        e = read_exact(c, buf, 4 + 2);
+    else if (hdr[3] == 0x04)
+        e = read_exact(c, buf, 16 + 2);
+    else if (hdr[3] == 0x03)
+    {
+        uint8_t alen;
+        e = read_exact(c, &alen, 1);
+        if (!e)
+            e = read_exact(c, buf, (size_t)alen + 2);
+    }
+    else
+    {
+        return mh_fail(c->res, MHTTP_ERR_PROTOCOL, "bad socks5 address type");
+    }
+
+    if (e)
+        return e;
+
+    // Whatever follows belongs to the origin TLS handshake or HTTP response
+    if (c->rpos != c->rlen)
+        return mh_fail(c->res, MHTTP_ERR_PROTOCOL, "unexpected data from socks5 proxy after CONNECT");
 
     return MHTTP_OK;
 }

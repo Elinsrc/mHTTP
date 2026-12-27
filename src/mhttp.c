@@ -22,6 +22,14 @@
 #include <zlib.h>
 #endif
 
+#ifdef MHTTP_WITH_BROTLI
+#include <brotli/decode.h>
+#endif
+
+#ifdef MHTTP_WITH_ZSTD
+#include <zstd.h>
+#endif
+
 #define DEFAULT_TIMEOUT_MS 10000
 #define DEFAULT_MAX_REDIRECTS 5
 #define DEFAULT_MAX_BODY (64u * 1024u * 1024u)
@@ -116,14 +124,14 @@ void mhttp_request_init(mhttp_request *req, const char *url)
     req->connect_timeout_ms = 0;
     req->max_redirects = DEFAULT_MAX_REDIRECTS;
     req->max_body_size = DEFAULT_MAX_BODY;
-#ifdef MHTTP_WITH_ZLIB
-    req->accept_decompression = 1;
+#if defined(MHTTP_WITH_ZLIB) || defined(MHTTP_WITH_BROTLI) || defined(MHTTP_WITH_ZSTD)
+    req->accept_decompression = MHTTP_DECOMPRESS_ALL;
 #endif
 }
 
 void mhttp_response_free(mhttp_response *res)
 {
-    if (!res) 
+    if (!res)
         return;
     free(res->body);
     free(res->headers);
@@ -249,7 +257,6 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
     char first_userinfo[sizeof(((mh_url *)0)->userinfo)] = "";
     const char **safe_headers = NULL;
     int crossed_origin = 0;
-    char *eff = NULL;
     char *url;
     int64_t total_deadline;
     int connect_timeout_ms;
@@ -293,8 +300,9 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
         if ((e = mh_url_parse(url, &u, res)))
             break;
 
-        free(eff);
-        eff = url_string(&u);
+        // Publish effective_url before the transfer so streaming callbacks see the resolved hop URL
+        free(res->effective_url);
+        res->effective_url = url_string(&u);
 
         origin_key(&u, origin, sizeof origin);
         if (!first_origin[0])
@@ -375,7 +383,6 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
     }
     free(url);
     free(safe_headers);
-    res->effective_url = eff;
 
     if (e)
     {
@@ -475,7 +482,7 @@ int mhttp_response_header(const mhttp_response *res, const char *name, char *out
         return 0;
 
     p = strchr(res->headers, '\n');
-    while (p && *++p) 
+    while (p && *++p)
     {
         size_t len = strcspn(p, "\n");
         char line[8192];
@@ -500,46 +507,46 @@ const char *mhttp_strerror(mhttp_error code)
 {
     switch (code)
     {
-        case MHTTP_OK:                     
-            return "no error";
-        case MHTTP_ERR_PARAM:              
-            return "invalid parameter";
-        case MHTTP_ERR_URL:                
-            return "malformed URL";
-        case MHTTP_ERR_NOMEM:              
-            return "out of memory";
-        case MHTTP_ERR_DNS:                
-            return "DNS resolution failed";
-        case MHTTP_ERR_CONNECT:            
-            return "connection failed";
-        case MHTTP_ERR_TLS:                
-            return "TLS handshake failed";
-        case MHTTP_ERR_NO_CA:              
-            return "no valid CA certificates";
-        case MHTTP_ERR_SEND:               
-            return "failed to send request";
-        case MHTTP_ERR_RECV:               
-            return "failed to receive response";
-        case MHTTP_ERR_TIMEOUT:            
-            return "operation timed out";
-        case MHTTP_ERR_CANCELLED:          
-            return "operation cancelled";
-        case MHTTP_ERR_PROTOCOL:           
-            return "protocol error";
-        case MHTTP_ERR_TOO_BIG:            
-            return "response too large";
-        case MHTTP_ERR_TOO_MANY_REDIRECTS: 
-            return "too many redirects";
-        case MHTTP_ERR_WRITE_CB:           
-            return "write callback failed";
-        case MHTTP_ERR_HTTP:               
-            return "HTTP error status";
-        case MHTTP_ERR_INIT:               
-            return "subsystem not initialized";
-        case MHTTP_ERR_IO:                 
-            return "file I/O error";
-        default:                           
-            return "unknown error";
+    case MHTTP_OK:
+        return "no error";
+    case MHTTP_ERR_PARAM:
+        return "invalid parameter";
+    case MHTTP_ERR_URL:
+        return "malformed URL";
+    case MHTTP_ERR_NOMEM:
+        return "out of memory";
+    case MHTTP_ERR_DNS:
+        return "DNS resolution failed";
+    case MHTTP_ERR_CONNECT:
+        return "connection failed";
+    case MHTTP_ERR_TLS:
+        return "TLS handshake failed";
+    case MHTTP_ERR_NO_CA:
+        return "no valid CA certificates";
+    case MHTTP_ERR_SEND:
+        return "failed to send request";
+    case MHTTP_ERR_RECV:
+        return "failed to receive response";
+    case MHTTP_ERR_TIMEOUT:
+        return "operation timed out";
+    case MHTTP_ERR_CANCELLED:
+        return "operation cancelled";
+    case MHTTP_ERR_PROTOCOL:
+        return "protocol error";
+    case MHTTP_ERR_TOO_BIG:
+        return "response too large";
+    case MHTTP_ERR_TOO_MANY_REDIRECTS:
+        return "too many redirects";
+    case MHTTP_ERR_WRITE_CB:
+        return "write callback failed";
+    case MHTTP_ERR_HTTP:
+        return "HTTP error status";
+    case MHTTP_ERR_INIT:
+        return "subsystem not initialized";
+    case MHTTP_ERR_IO:
+        return "file I/O error";
+    default:
+        return "unknown error";
     }
 }
 
@@ -551,5 +558,28 @@ const char *mhttp_zlib_version(void)
     return buf;
 #else
     return "zlib/none";
+#endif
+}
+
+const char *mhttp_brotli_version(void)
+{
+#ifdef MHTTP_WITH_BROTLI
+    static MH_THREAD_LOCAL char buf[64];
+    uint32_t v = BrotliDecoderVersion();
+    snprintf(buf, sizeof buf, "brotli/%u.%u.%u", v >> 24, (v >> 12) & 0xfffu, v & 0xfffu);
+    return buf;
+#else
+    return "brotli/none";
+#endif
+}
+
+const char *mhttp_zstd_version(void)
+{
+#ifdef MHTTP_WITH_ZSTD
+    static MH_THREAD_LOCAL char buf[64];
+    snprintf(buf, sizeof buf, "zstd/%s", ZSTD_versionString());
+    return buf;
+#else
+    return "zstd/none";
 #endif
 }
