@@ -29,6 +29,7 @@ void print_usage(void)
         "  -I, --head       Fetch HTTP headers only (same as -X HEAD -i)\n"
         "  -H \"N: V\"        Extra HTTP header (can be repeated, max %d)\n"
         "  -d DATA          Request body data (sets default method to POST)\n"
+        "  -T FILE          Upload FILE (streamed; \"-\" for stdin, default method PUT)\n"
         "  -o FILE          Write response body to FILE\n"
         "  -O               Save to a file using the remote file name (from\n"
         "                   Content-Disposition or the URL path); cannot be\n"
@@ -71,7 +72,12 @@ int parse_args(int argc, char **argv, cli_options *opts)
     {
         const char *arg = argv[i];
 
-        if (!strcmp(arg, "-V") || !strcmp(arg, "--version"))
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help"))
+        {
+            print_usage();
+            return 1;
+        }
+        else if (!strcmp(arg, "-V") || !strcmp(arg, "--version"))
         {
             print_version();
             return 1;
@@ -103,6 +109,12 @@ int parse_args(int argc, char **argv, cli_options *opts)
             if (++i >= argc)
                 return -1;
             opts->data = argv[i];
+        }
+        else if (!strcmp(arg, "-T"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->upload_file = argv[i];
         }
         else if (!strcmp(arg, "-o"))
         {
@@ -230,6 +242,8 @@ void fill_request(mhttp_request *req, const cli_options *opts)
 
     if (opts->method)
         req->method = opts->method;
+    else if (opts->upload_file)
+        req->method = "PUT";
     else
         req->method = opts->data ? "POST" : "GET";
 

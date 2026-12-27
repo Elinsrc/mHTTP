@@ -22,7 +22,7 @@ typedef struct
     struct mh_ca *ca; // CA bundle the TLS configuration points into
 } mh_tls_ctx;
 
-typedef struct 
+typedef struct
 {
     mh_sock sock;
     mh_tls_ctx tls;       // TLS session with the origin server

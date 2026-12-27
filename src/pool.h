@@ -12,7 +12,7 @@
    Connections that expired or were closed by the server are dropped on the way */
 mh_conn *mh_pool_take(mhttp_session *s, const char *key);
 
-/* Hands a connection that is ready for the next request to the session. 
+/* Hands a connection that is ready for the next request to the session.
    The session owns it from now on */
 void mh_pool_put(mhttp_session *s, const char *key, mh_conn *c);
 

@@ -24,6 +24,9 @@ extern "C" {
 #define MHTTP_DECOMPRESS_BR (1 << 3)
 #define MHTTP_DECOMPRESS_ZSTD (1 << 4)
 
+// Return value from mhttp_read_fn to abort an upload
+#define MHTTP_READ_ABORT ((size_t)-1)
+
 typedef enum mhttp_error
 {
    MHTTP_OK = 0,
@@ -44,13 +47,15 @@ typedef enum mhttp_error
    MHTTP_ERR_WRITE_CB,
    MHTTP_ERR_HTTP,
    MHTTP_ERR_INIT,
-   MHTTP_ERR_IO
+   MHTTP_ERR_IO,
+   MHTTP_ERR_READ_CB
 } mhttp_error;
 
 // Pool of idle keep-alive connections, see mhttp_session_new()
 typedef struct mhttp_session mhttp_session;
 
 typedef size_t (*mhttp_write_fn)(const void *data, size_t len, void *user);
+typedef size_t (*mhttp_read_fn)(void *dst, size_t max_len, void *user);
 typedef int (*mhttp_progress_fn)(int64_t now, int64_t total, void *user);
 typedef int (*mhttp_cancel_fn)(void *user);
 
@@ -62,6 +67,13 @@ typedef struct mhttp_request
    const void *body;
    size_t body_len;
    const char *user_agent;
+
+   /* Streaming request body upload callback (mutually exclusive with body).
+      When body_len > 0, sends Content-Length; when body_len == 0, sends
+      Transfer-Encoding: chunked until on_read returns 0. Returning
+      MHTTP_READ_ABORT (or > max_len) aborts with MHTTP_ERR_READ_CB */
+   mhttp_read_fn on_read;
+   void *on_read_user;
 
    int timeout_ms;
    int connect_timeout_ms;

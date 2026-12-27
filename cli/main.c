@@ -47,6 +47,17 @@ static int64_t file_size64(const char *path)
     return (int64_t)st.st_size;
 }
 
+static size_t read_from_file(void *dst, size_t max_len, void *user)
+{
+    FILE *f = (FILE *)user;
+    size_t n = fread(dst, 1, max_len, f);
+
+    if (n == 0 && ferror(f))
+        return MHTTP_READ_ABORT;
+
+    return n;
+}
+
 static int run(const cli_options *user_opts)
 {
     cli_options local = *user_opts;
@@ -55,6 +66,7 @@ static int run(const cli_options *user_opts)
     mhttp_response res;
     mhttp_error err;
     transfer_ctx tc;
+    FILE *upload_f = NULL;
     const char *combined_headers[MAX_HEADERS + 2];
     char range_value[64];
     int save_to_file;
@@ -85,10 +97,16 @@ static int run(const cli_options *user_opts)
         return 2;
     }
 
+    if (opts->upload_file && opts->data)
+    {
+        fprintf(stderr, "mhttp: -T cannot be combined with -d\n");
+        return 2;
+    }
+
     is_head = (local.method && str_ieq(local.method, "HEAD"));
 
-    // HEAD responses carry no body, so never auto-switch into file download mode
-    if (!is_head && !local.out_file && !local.auto_save && !local.resume && !local.force_stdout && ISATTY(FILENO(stdout)))
+    // HEAD responses carry no body and -T uploads shouldn't accidentally auto-save the server reply
+    if (!is_head && !local.upload_file && !local.out_file && !local.auto_save && !local.resume && !local.force_stdout && ISATTY(FILENO(stdout)))
     {
         auto_mode = 1;
 
@@ -115,6 +133,52 @@ static int run(const cli_options *user_opts)
     req.is_cancelled = is_cancelled_cb;
     req.is_cancelled_user = NULL;
 
+    if (opts->upload_file)
+    {
+        if (strcmp(opts->upload_file, "-") == 0)
+        {
+            upload_f = stdin;
+            req.on_read = read_from_file;
+            req.on_read_user = upload_f;
+            req.body_len = 0; // unknown size -> Transfer-Encoding: chunked
+        }
+        else
+        {
+            int64_t sz = file_size64(opts->upload_file);
+
+            if (sz < 0)
+            {
+                perror(opts->upload_file);
+                return 1;
+            }
+
+            if ((uint64_t)sz > (uint64_t)SIZE_MAX)
+            {
+                fprintf(stderr, "mhttp: upload file too large: %s\n", opts->upload_file);
+                return 1;
+            }
+
+            if (sz > 0)
+            {
+                upload_f = fopen(opts->upload_file, "rb");
+                if (!upload_f)
+                {
+                    perror(opts->upload_file);
+                    return 1;
+                }
+                req.on_read = read_from_file;
+                req.on_read_user = upload_f;
+                req.body_len = (size_t)sz;
+            }
+            else
+            {
+                // Keep 0-byte files as Content-Length: 0 rather than empty chunked stream
+                req.body = "";
+                req.body_len = 0;
+            }
+        }
+    }
+
     if (auto_mode)
         req.follow_redirects = 1;
 
@@ -140,6 +204,8 @@ static int run(const cli_options *user_opts)
             tc.f = fopen(opts->out_file, tc.resume_offset > 0 ? "ab" : "wb");
             if (!tc.f)
             {
+                if (upload_f && upload_f != stdin)
+                    fclose(upload_f);
                 perror(opts->out_file);
                 return 1;
             }
@@ -193,6 +259,9 @@ static int run(const cli_options *user_opts)
     }
 
     err = mhttp_perform(&req, &res);
+
+    if (upload_f && upload_f != stdin)
+        fclose(upload_f);
 
     if (tc.f)
         fclose(tc.f);
@@ -289,7 +358,9 @@ static int run(const cli_options *user_opts)
         int64_t elapsed_ms = tc.started ? (now_ms() - tc.start_ms) : 0;
         double avg_speed = tc.started ? (double)tc.session_bytes * 1000.0 / (double)(elapsed_ms > 0 ? elapsed_ms : 1) : 0.0;
         char total_str[32], avg_str[32], time_str[32];
-        const char *done_target = tc.out_path ? tc.out_path : (is_head ? "(HEAD request, no body)" : "(empty response, nothing saved)");
+        const char *done_target = tc.out_path ? tc.out_path
+                                              : (is_head ? "(HEAD request, no body)"
+                                                         : "(empty response, nothing saved)");
 
         format_size(total_bytes, total_str, sizeof total_str);
         format_speed(avg_speed, avg_str, sizeof avg_str);

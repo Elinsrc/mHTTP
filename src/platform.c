@@ -122,7 +122,7 @@ int mh_sock_wait(mh_sock s, int for_write, int timeout_ms)
     p.revents = 0;
 
     r = poll(&p, 1, timeout_ms);
-    if (r < 0) 
+    if (r < 0)
         return errno == EINTR ? 0 : -1;
     return r == 0 ? 0 : 1;
 #endif

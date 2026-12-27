@@ -32,10 +32,19 @@
 #define MH_LINE_MAX 8192
 #define MH_HEADERS_MAX 65536
 #define MH_DRAIN_MAX 65536 /* redirect bodies up to this size are read to keep the connection */
+#define MH_UPLOAD_CHUNK 16384
 
 static int needs_content_length(const mh_message *m)
 {
+    if (m->on_read)
+        return m->body_len > 0;
+
     return m->body_len || !strcmp(m->method, "POST") || !strcmp(m->method, "PUT") || !strcmp(m->method, "PATCH");
+}
+
+static int needs_chunked_upload(const mh_message *m)
+{
+    return m->on_read != NULL && m->body_len == 0;
 }
 
 static int has_header(const char *const *headers, const char *name)
@@ -132,7 +141,84 @@ static int is_http_proxy(const mh_route *r)
     return r->proxy && (r->proxy->scheme == MH_SCHEME_HTTP || r->proxy->scheme == MH_SCHEME_HTTPS);
 }
 
-static mhttp_error send_request(mh_conn *c, const mhttp_request *req, const mh_message *msg, const mh_url *url, const mh_route *route, int stall_timeout_ms)
+static mhttp_error stream_body_fixed(mh_conn *c, const mhttp_request *req, const mh_message *msg, int stall_timeout_ms, int *read_started)
+{
+    uint8_t buf[MH_UPLOAD_CHUNK];
+    size_t remaining = msg->body_len;
+
+    while (remaining > 0)
+    {
+        size_t want = remaining < sizeof buf ? remaining : sizeof buf;
+        size_t n;
+        mhttp_error e;
+
+        if (mh_is_cancelled(req))
+            return mh_fail_wait(c->res, MHTTP_ERR_CANCELLED);
+
+        *read_started = 1;
+        n = msg->on_read(buf, want, msg->on_read_user);
+
+        if (n == MHTTP_READ_ABORT || n > want)
+            return mh_fail(c->res, MHTTP_ERR_READ_CB, "read callback aborted transfer");
+        if (n == 0)
+            return mh_fail(c->res, MHTTP_ERR_READ_CB, "read callback hit EOF before body_len");
+
+        e = mh_conn_write(c, buf, n);
+        if (e)
+            return e;
+
+        refresh_stall(c, stall_timeout_ms);
+        remaining -= n;
+    }
+
+    return MHTTP_OK;
+}
+
+static mhttp_error stream_body_chunked(mh_conn *c, const mhttp_request *req, const mh_message *msg, int stall_timeout_ms, int *read_started)
+{
+    // Leave 32 bytes ahead of buf so each chunk header+data+CRLF goes out in a single write
+    uint8_t frame[32 + MH_UPLOAD_CHUNK + 2];
+    uint8_t *buf = frame + 32;
+
+    for (;;)
+    {
+        char hdr[32];
+        int hlen;
+        size_t n;
+        mhttp_error e;
+
+        if (mh_is_cancelled(req))
+            return mh_fail_wait(c->res, MHTTP_ERR_CANCELLED);
+
+        *read_started = 1;
+        n = msg->on_read(buf, MH_UPLOAD_CHUNK, msg->on_read_user);
+
+        if (n == MHTTP_READ_ABORT || n > MH_UPLOAD_CHUNK)
+            return mh_fail(c->res, MHTTP_ERR_READ_CB, "read callback aborted transfer");
+
+        if (n == 0)
+        {
+            e = mh_conn_write(c, (const uint8_t *)"0\r\n\r\n", 5);
+            if (e)
+                return e;
+            refresh_stall(c, stall_timeout_ms);
+            return MHTTP_OK;
+        }
+
+        hlen = snprintf(hdr, sizeof hdr, "%zx\r\n", n);
+        memcpy(buf - hlen, hdr, (size_t)hlen);
+        buf[n] = '\r';
+        buf[n + 1] = '\n';
+
+        e = mh_conn_write(c, buf - hlen, (size_t)hlen + n + 2);
+        if (e)
+            return e;
+
+        refresh_stall(c, stall_timeout_ms);
+    }
+}
+
+static mhttp_error send_request(mh_conn *c, const mhttp_request *req, const mh_message *msg, const mh_url *url, const mh_route *route, int stall_timeout_ms, int *read_started)
 {
     mh_strbuf head = {0};
     mhttp_error e;
@@ -180,7 +266,9 @@ static mhttp_error send_request(mh_conn *c, const mhttp_request *req, const mh_m
             ok &= mh_sb_addf(&head, "%s\r\n", *h);
     }
 
-    if (!has_header(msg->headers, "Content-Length") && needs_content_length(msg))
+    if (needs_chunked_upload(msg) && !has_header(msg->headers, "Transfer-Encoding"))
+        ok &= mh_sb_addf(&head, "Transfer-Encoding: chunked\r\n");
+    else if (!has_header(msg->headers, "Content-Length") && needs_content_length(msg))
         ok &= mh_sb_addf(&head, "Content-Length: %llu\r\n", (unsigned long long)msg->body_len);
 
     ok &= mh_sb_addf(&head, "\r\n");
@@ -197,6 +285,13 @@ static mhttp_error send_request(mh_conn *c, const mhttp_request *req, const mh_m
         return e;
 
     refresh_stall(c, stall_timeout_ms);
+
+    if (msg->on_read)
+    {
+        if (msg->body_len > 0)
+            return stream_body_fixed(c, req, msg, stall_timeout_ms, read_started);
+        return stream_body_chunked(c, req, msg, stall_timeout_ms, read_started);
+    }
 
     if (msg->body_len)
     {
@@ -991,6 +1086,7 @@ mhttp_error mh_http_exchange(const mhttp_request *req, const mh_message *msg, co
     for (;;)
     {
         int reused = 0;
+        int read_started = 0;
 
         c = (route->session && !fresh_only) ? mh_pool_take(route->session, key) : NULL;
 
@@ -1012,7 +1108,7 @@ mhttp_error mh_http_exchange(const mhttp_request *req, const mh_message *msg, co
         if (!e)
         {
             refresh_stall(c, stall_timeout_ms);
-            e = send_request(c, req, msg, url, route, stall_timeout_ms);
+            e = send_request(c, req, msg, url, route, stall_timeout_ms, &read_started);
         }
 
         if (!e)
@@ -1020,8 +1116,9 @@ mhttp_error mh_http_exchange(const mhttp_request *req, const mh_message *msg, co
 
         /* A kept connection may have been closed by the server in the meantime.
            When that is all that went wrong, the request never got a single
-           answer byte, so it is safe to try once more on a new connection */
-        if (e && reused && c->rx_bytes == 0 &&
+           answer byte, so it is safe to try once more on a new connection
+           (unless a non-rewindable on_read callback was already called) */
+        if (e && reused && !read_started && c->rx_bytes == 0 &&
             (e == MHTTP_ERR_SEND || ((e == MHTTP_ERR_RECV || e == MHTTP_ERR_PROTOCOL) && is_idempotent(msg->method))))
         {
             mh_conn_free(c);

@@ -215,9 +215,17 @@ static mhttp_error validate_request(const mhttp_request *req, mhttp_response *re
     if (req->method && !valid_method(req->method))
         return mh_fail(res, MHTTP_ERR_PARAM, "invalid HTTP method");
 
+    if (req->body && req->on_read)
+        return mh_fail(res, MHTTP_ERR_PARAM, "cannot set both body and on_read");
+
     for (size_t i = 0; req->headers && req->headers[i]; i++)
+    {
         if (!valid_header(req->headers[i]))
             return mh_fail(res, MHTTP_ERR_PARAM, "invalid header: %s", req->headers[i]);
+
+        if (req->on_read && req->body_len == 0 && mh_header_value(req->headers[i], "Content-Length"))
+            return mh_fail(res, MHTTP_ERR_PARAM, "set body_len instead of Content-Length when using on_read");
+    }
 
     return MHTTP_OK;
 }
@@ -269,6 +277,8 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
     msg.headers = req->headers;
     msg.body = req->body;
     msg.body_len = req->body_len;
+    msg.on_read = req->on_read;
+    msg.on_read_user = req->on_read_user;
 
     connect_timeout_ms = req->connect_timeout_ms > 0 ? req->connect_timeout_ms : (req->timeout_ms > 0 ? req->timeout_ms : DEFAULT_TIMEOUT_MS);
 
@@ -357,6 +367,13 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
             break;
         }
 
+        if (!redirect_becomes_get(res->status) && msg.on_read)
+        {
+            mh_url_free(&u);
+            e = mh_fail(res, MHTTP_ERR_READ_CB, "cannot redirect streaming upload body");
+            break;
+        }
+
         next = mh_url_resolve(&u, location);
         was_https = u.https;
         mh_url_free(&u);
@@ -380,6 +397,8 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
                 msg.method = "GET";
             msg.body = NULL;
             msg.body_len = 0;
+            msg.on_read = NULL;
+            msg.on_read_user = NULL;
         }
     }
     free(url);
@@ -614,6 +633,8 @@ const char *mhttp_strerror(mhttp_error code)
             return "subsystem not initialized";
         case MHTTP_ERR_IO:
             return "file I/O error";
+        case MHTTP_ERR_READ_CB:
+            return "read callback failed";
         default:
             return "unknown error";
     }

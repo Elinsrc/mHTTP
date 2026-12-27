@@ -12,6 +12,7 @@ typedef struct
 {
     const char *url;
     const char *out_file;
+    const char *upload_file;
     const char *data;
     const char *method;
     const char *ca_file;

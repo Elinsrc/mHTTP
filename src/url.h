@@ -14,7 +14,7 @@ typedef enum
     MH_SCHEME_SOCKS5H
 } mh_scheme;
 
-typedef struct 
+typedef struct
 {
     mh_scheme scheme;
     int https;

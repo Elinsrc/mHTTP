@@ -9,6 +9,7 @@ TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), and response
 - HTTP and HTTPS (TLS 1.2 / 1.3, certificate verification)
 - `Content-Length`, chunked and read-until-close response bodies
 - Transparent `gzip`, `deflate`, `br` (Brotli) and `zstd` (Zstandard) decompression
+- Streaming request uploads (fixed `Content-Length` or `Transfer-Encoding: chunked`)
 - Redirects (301, 302, 303, 307, 308) with a configurable limit
 - Connect timeout, idle/stall timeout, a total timeout for the whole request and cancellation
 - Keep-alive: sessions reuse connections (including TLS) between requests
@@ -54,6 +55,8 @@ Options:
   -I, --head       Fetch HTTP headers only (same as -X HEAD -i)
   -H "N: V"        Extra HTTP header (can be repeated, max 32)
   -d DATA          Request body data (sets default method to POST)
+  -T FILE          Upload FILE as the request body (sets default method to PUT;
+                   use -T - to read from stdin with chunked transfer)
   -o FILE          Write response body to FILE
   -O               Save to a file using the remote file name (from
                    Content-Disposition or the URL path); cannot be
@@ -98,6 +101,10 @@ mhttp-cli -x socks5h://user:pass@proxy.example:1080 --max-time 60 -L -O https://
 
 # POST JSON
 mhttp-cli -H "Content-Type: application/json" -d '{"name":"test"}' https://example.com/api
+
+# Upload a file (PUT with Content-Length) or stream from stdin (chunked)
+mhttp-cli -H "Content-Type: application/json" -T payload.json https://example.com/upload
+printf 'hello' | mhttp-cli -X POST -T - https://example.com/upload
 ```
 
 ## Library usage
@@ -155,7 +162,7 @@ mhttp_error e = mhttp_perform(&req, &res);
 mhttp_response_free(&res);
 ```
 
-`res.effective_url` holds the URL of the last request after redirects. After `mhttp_perform()`, `res` also exposes transfer telemetry: `res.http_version`, `res.tls_version`, `res.tls_cipher`, `res.ttfb_ms`, `res.raw_body_len` (wire bytes received before decompression), and `res.decompressed`.
+`res.effective_url` holds the URL of the last request after redirects. After `mhttp_perform()`, `res` also exposes transfer telemetry: `res.http_version`, `res.tls_version`, `res.tls_cipher`, `res.ttfb_ms`, `res.raw_body_len` (wire bytes received before decompression), and `res.decompressed`. Response headers can be inspected with `mhttp_response_header()` or iterated across repeated headers (such as `Set-Cookie`) with `mhttp_response_header_next()`.
 
 `mhttp_request_init` sets sensible defaults: 10 s timeout, up to 5 redirects (redirects are disabled until `follow_redirects` is set), 64 MiB response size limit, and decompression enabled (`req.accept_decompression = MHTTP_DECOMPRESS_ALL`, configurable via `MHTTP_DECOMPRESS_NONE`, `MHTTP_DECOMPRESS_GZIP`, `MHTTP_DECOMPRESS_DEFLATE`, `MHTTP_DECOMPRESS_BR`, `MHTTP_DECOMPRESS_ZSTD`).
 
@@ -184,6 +191,28 @@ req.max_body_size = 0; // no limit when streaming
 
 When `on_data` is set, the body is passed to the callback and not stored in `res.body`. Returning fewer bytes than `len` aborts the transfer.
 
+### Streaming a request upload
+
+```c
+static size_t read_cb(void *dst, size_t max_len, void *user)
+{
+    FILE *f = (FILE *)user;
+    size_t n = fread(dst, 1, max_len, f);
+    if (n == 0 && ferror(f))
+        return MHTTP_READ_ABORT;
+    return n; // 0 indicates EOF
+}
+
+FILE *f = fopen("upload.bin", "rb");
+mhttp_request_init(&req, "https://example.com/upload");
+req.method = "PUT";
+req.on_read = read_cb;
+req.on_read_user = f;
+req.body_len = file_size; // > 0 sends Content-Length; 0 sends Transfer-Encoding: chunked
+```
+
+`on_read` cannot be combined with `req.body`. Returning `MHTTP_READ_ABORT` aborts the request with `MHTTP_ERR_READ_CB`. If `req.body_len > 0`, `on_read` must supply at least `req.body_len` bytes before returning `0`; if `req.body_len == 0`, mHTTP sends the stream using `Transfer-Encoding: chunked` until `on_read` returns `0`.
+
 ### Keep-alive
 
 By default every request opens its own connection. Create a session and requests to the same server reuse one connection instead, which saves the TCP and TLS handshakes:
@@ -202,7 +231,7 @@ for (int i = 0; i < 10; i++)
 mhttp_session_free(session); // before mhttp_global_cleanup()
 ```
 
-A session keeps up to 8 idle connections for 30 seconds each. A connection that the server closed in the meantime is detected and replaced. If a kept connection breaks before the server answered with a single byte, the request is repeated once on a new connection, unless it is a POST or PATCH whose request was already sent. A session can be shared by several threads: each request takes a connection for itself, so no two threads ever use the same one.
+A session keeps up to 8 idle connections for 30 seconds each. A connection that the server closed in the meantime is detected and replaced. If a kept connection breaks before the server answered with a single byte, the request is repeated once on a new connection, unless it is a `POST` or `PATCH` whose request was already sent or a streaming upload where `on_read` has already been invoked. A session can be shared by several threads: each request takes a connection for itself, so no two threads ever use the same one.
 
 ### Timeouts
 
@@ -256,7 +285,7 @@ mHTTP can be used from any number of threads:
 - `mhttp_global_init()` and `mhttp_global_cleanup()` are counted and may be called from several threads. Every successful init needs one cleanup, and the library is shut down by the last one.
 - CA certificates can be replaced while requests are running (`mhttp_set_ca_file()`, `mhttp_set_ca_pem()`, `mhttp_load_system_ca()`, `mhttp_ca_update()`). Requests that are already running keep the bundle they started with.
 
-Not allowed: calling `mhttp_global_cleanup()` (the last one) or `mhttp_session_free()` while a request that uses it is still running, and sharing one request or response between threads. `mhttp_tls_version()`, `mhttp_zlib_version()`, `mhttp_brotli_version()`, `mhttp_zstd_version()` and `mhttp_ca_system_source()` return a string that stays valid until the next call in the same thread. Callbacks (`on_data`, `on_progress`, `is_cancelled`) run in the thread that called `mhttp_perform()`.
+Not allowed: calling `mhttp_global_cleanup()` (the last one) or `mhttp_session_free()` while a request that uses it is still running, and sharing one request or response between threads. `mhttp_tls_version()`, `mhttp_zlib_version()`, `mhttp_brotli_version()`, `mhttp_zstd_version()` and `mhttp_ca_system_source()` return a string that stays valid until the next call in the same thread. Callbacks (`on_read`, `on_data`, `on_progress`, `is_cancelled`) run in the thread that called `mhttp_perform()`.
 
 On Linux the library needs pthreads, which CMake links automatically. Mbed TLS is built with its threading support switched on (`src/mbedtls_config/`), using mHTTP's own mutexes, so this works on Windows as well. A project that adds mHTTP with `add_subdirectory` should not set its own `MBEDTLS_USER_CONFIG_FILE` for the bundled Mbed TLS.
 
