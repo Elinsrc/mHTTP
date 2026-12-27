@@ -11,9 +11,11 @@
 #include "url.h"
 #include "util.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <mbedtls/ecp.h>
 #include <mbedtls/ssl_ciphersuites.h>
@@ -31,9 +33,11 @@
 #include <zstd.h>
 #endif
 
-#define DEFAULT_TIMEOUT_MS    10000
+#define DEFAULT_TIMEOUT_MS 10000
 #define DEFAULT_MAX_REDIRECTS 5
-#define DEFAULT_MAX_BODY      (64u * 1024u * 1024u)
+#define DEFAULT_MAX_BODY (64u * 1024u * 1024u)
+#define DEFAULT_RETRY_DELAY_MS 500
+#define DEFAULT_RETRY_MAX_DELAY_MS 30000
 
 // Init and cleanup are counted: every successful mhttp_global_init() needs one mhttp_global_cleanup(), and the library is torn down by the last one. Both may be called from any thread
 static mh_mutex g_init_lock = MH_MUTEX_INIT;
@@ -257,7 +261,344 @@ static const char **strip_sensitive_headers(const char *const *headers)
     return out;
 }
 
-static mhttp_error perform_url(const mhttp_request *req, const char *start_url, mhttp_response *res)
+static int is_retryable_status(int status)
+{
+    return status == 429 || status == 502 || status == 503 || status == 504;
+}
+
+static int is_idempotent_method(const char *method)
+{
+    const char *m = method ? method : "GET";
+    return !strcmp(m, "GET") || !strcmp(m, "HEAD") || !strcmp(m, "PUT") || !strcmp(m, "DELETE") || !strcmp(m, "OPTIONS") || !strcmp(m, "TRACE");
+}
+
+static int64_t days_from_civil(int y, int m, int d)
+{
+    y -= m <= 2;
+    {
+        int era = (y >= 0 ? y : y - 399) / 400;
+        unsigned yoe = (unsigned)(y - era * 400);
+        unsigned doy = (153u * (unsigned)(m + (m > 2 ? -3 : 9)) + 2u) / 5u + (unsigned)d - 1u;
+        unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+        return (int64_t)era * 146097 + (int64_t)doe - 719468;
+    }
+}
+
+static int parse_month(const char *s)
+{
+    static const char *const months[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+
+    for (int i = 0; i < 12; i++)
+        if (mh_ci_ncmp(s, months[i], 3) == 0)
+            return i + 1;
+
+    return 0;
+}
+
+static int parse_uint_span(const char **p, int max_digits, int *out)
+{
+    const char *s = *p;
+    int v = 0, n = 0;
+
+    while (n < max_digits && *s >= '0' && *s <= '9')
+    {
+        v = v * 10 + (*s - '0');
+        s++;
+        n++;
+    }
+
+    if (n == 0)
+        return 0;
+
+    *p = s;
+    *out = v;
+    return 1;
+}
+
+// Parses RFC 9110 HTTP-date (IMF-fixdate, RFC 850, asctime) to UTC Unix seconds
+static int parse_http_date_sec(const char *s, int64_t *out_sec)
+{
+    const char *comma = strchr(s, ',');
+    int day = 0, mon = 0, year = 0, hour = 0, min = 0, sec = 0;
+
+    if (comma)
+    {
+        const char *p = comma + 1;
+        while (*p == ' ' || *p == '\t')
+            p++;
+
+        if (!parse_uint_span(&p, 2, &day) || (*p != ' ' && *p != '-'))
+            return 0;
+        p++;
+
+        mon = parse_month(p);
+        if (!mon)
+            return 0;
+        p += 3;
+
+        if (*p != ' ' && *p != '-')
+            return 0;
+        p++;
+
+        if (!parse_uint_span(&p, 4, &year))
+            return 0;
+        if (year < 100)
+            year += (year < 70) ? 2000 : 1900;
+
+        while (*p == ' ')
+            p++;
+
+        if (!parse_uint_span(&p, 2, &hour) || *p != ':')
+            return 0;
+        p++;
+        if (!parse_uint_span(&p, 2, &min) || *p != ':')
+            return 0;
+        p++;
+        if (!parse_uint_span(&p, 2, &sec))
+            return 0;
+    }
+    else
+    {
+        const char *p = s;
+        while (*p && *p != ' ')
+            p++;
+        while (*p == ' ')
+            p++;
+
+        mon = parse_month(p);
+        if (!mon)
+            return 0;
+        p += 3;
+
+        while (*p == ' ')
+            p++;
+        if (!parse_uint_span(&p, 2, &day))
+            return 0;
+        while (*p == ' ')
+            p++;
+
+        if (!parse_uint_span(&p, 2, &hour) || *p != ':')
+            return 0;
+        p++;
+        if (!parse_uint_span(&p, 2, &min) || *p != ':')
+            return 0;
+        p++;
+        if (!parse_uint_span(&p, 2, &sec))
+            return 0;
+
+        while (*p == ' ')
+            p++;
+        if (!parse_uint_span(&p, 4, &year))
+            return 0;
+    }
+
+    if (year < 1970 || mon < 1 || mon > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 60)
+        return 0;
+
+    *out_sec = days_from_civil(year, mon, day) * 86400 + (int64_t)hour * 3600 + (int64_t)min * 60 + sec;
+    return 1;
+}
+
+// Parses Retry-After (seconds or HTTP-date); returns >= 0 ms if present and valid, or -1
+static int parse_retry_after_ms(const mhttp_response *res, int max_delay_ms)
+{
+    char val[128];
+    const char *p;
+    size_t len;
+    int all_digits = 1;
+
+    if (mhttp_response_header(res, "Retry-After", val, sizeof val) <= 0)
+        return -1;
+
+    p = val;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    len = strlen(p);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t'))
+        len--;
+
+    if (len == 0)
+        return -1;
+
+    for (size_t i = 0; i < len; i++)
+    {
+        if (p[i] < '0' || p[i] > '9')
+        {
+            all_digits = 0;
+            break;
+        }
+    }
+
+    if (all_digits)
+    {
+        char *endp = NULL;
+        unsigned long long secs;
+
+        errno = 0;
+        secs = strtoull(p, &endp, 10);
+        if (errno == ERANGE || secs > (unsigned long long)(max_delay_ms / 1000))
+            return max_delay_ms;
+
+        {
+            int ms = (int)(secs * 1000ULL);
+            return ms > max_delay_ms ? max_delay_ms : ms;
+        }
+    }
+
+    {
+        int64_t target_sec = 0;
+        if (parse_http_date_sec(p, &target_sec))
+        {
+            int64_t now_sec = (int64_t)time(NULL);
+            int64_t diff_sec = target_sec - now_sec;
+
+            if (diff_sec <= 0)
+                return 0;
+            if (diff_sec > (int64_t)(max_delay_ms / 1000))
+                return max_delay_ms;
+
+            {
+                int ms = (int)(diff_sec * 1000);
+                return ms > max_delay_ms ? max_delay_ms : ms;
+            }
+        }
+    }
+
+    return -1;
+}
+
+static int compute_retry_delay_ms(const mhttp_request *req, const mhttp_response *res, int attempt)
+{
+    int base = req->retry_delay_ms > 0 ? req->retry_delay_ms : DEFAULT_RETRY_DELAY_MS;
+    int cap = req->retry_max_delay_ms > 0 ? req->retry_max_delay_ms : DEFAULT_RETRY_MAX_DELAY_MS;
+    int shift;
+    int64_t delay;
+
+    if (res && res->status > 0)
+    {
+        int ra = parse_retry_after_ms(res, cap);
+        if (ra >= 0)
+            return ra;
+    }
+
+    shift = attempt < 20 ? attempt : 20;
+    delay = (int64_t)base << shift;
+    if (delay > cap)
+        delay = cap;
+
+    // +/- 20% jitter so multiple clients retrying together spread out
+    if (delay >= 5)
+    {
+        uint64_t seed = (uint64_t)mh_now_ms() ^ ((uint64_t)(uintptr_t)res >> 4) ^ (uint64_t)(attempt * 2654435761u);
+        int64_t span = delay / 5;
+        int64_t offset = (int64_t)(seed % (uint64_t)(span * 2 + 1)) - span;
+        delay += offset;
+        if (delay < 0)
+            delay = 0;
+        if (delay > cap)
+            delay = cap;
+    }
+
+    return (int)delay;
+}
+
+// Sleeps in short slices so cancellation callbacks and total_deadline take effect promptly.
+// Returns 1 if finished, 0 if cancelled, -1 if total_deadline expired
+static int sleep_interruptible(const mhttp_request *req, int delay_ms, int64_t total_deadline)
+{
+    int64_t end = mh_now_ms() + delay_ms;
+
+    if (total_deadline != INT64_MAX && end >= total_deadline)
+        return -1;
+
+    for (;;)
+    {
+        int64_t now;
+        int64_t rem;
+
+        if (mh_is_cancelled(req))
+            return 0;
+
+        now = mh_now_ms();
+        if (total_deadline != INT64_MAX && now >= total_deadline)
+            return -1;
+
+        rem = end - now;
+        if (rem <= 0)
+            return 1;
+
+        mh_sleep_ms(rem > 50 ? 50 : (int)rem);
+    }
+}
+
+typedef struct
+{
+    mhttp_read_fn orig_read;
+    void *orig_read_user;
+    int read_called;
+
+    const mhttp_request *orig_req;
+    const mhttp_response *res;
+    mhttp_write_fn orig_data;
+    void *orig_data_user;
+    mhttp_progress_fn orig_progress;
+    void *orig_progress_user;
+    int retries_left;
+    int data_forwarded;
+} retry_guard_ctx;
+
+static size_t guarded_on_read(void *dst, size_t max_len, void *user)
+{
+    retry_guard_ctx *ctx = (retry_guard_ctx *)user;
+    ctx->read_called = 1;
+    return ctx->orig_read(dst, max_len, ctx->orig_read_user);
+}
+
+static size_t guarded_on_data(const void *data, size_t len, void *user)
+{
+    retry_guard_ctx *ctx = (retry_guard_ctx *)user;
+
+    // Drain retryable HTTP error bodies silently instead of corrupting the caller's stream
+    if (ctx->retries_left > 0 && is_retryable_status(ctx->res->status))
+        return len;
+
+    ctx->data_forwarded = 1;
+    return ctx->orig_data(data, len, ctx->orig_data_user);
+}
+
+static int guarded_on_progress(int64_t now, int64_t total, void *user)
+{
+    retry_guard_ctx *ctx = (retry_guard_ctx *)user;
+
+    if (ctx->retries_left > 0 && is_retryable_status(ctx->res->status))
+        return mh_is_cancelled(ctx->orig_req);
+
+    return ctx->orig_progress(now, total, ctx->orig_progress_user);
+}
+
+static int should_retry(const mhttp_request *req, mhttp_error e, const mhttp_response *res, const retry_guard_ctx *guard)
+{
+    if (guard->retries_left <= 0 || guard->read_called || guard->data_forwarded)
+        return 0;
+
+    if (e == MHTTP_OK)
+        return is_retryable_status(res->status);
+
+    // DNS / connect failures never sent any request bytes, so any method can retry safely
+    if (e == MHTTP_ERR_DNS || e == MHTTP_ERR_CONNECT)
+        return 1;
+
+    if (e == MHTTP_ERR_TIMEOUT || e == MHTTP_ERR_SEND || e == MHTTP_ERR_RECV || e == MHTTP_ERR_IO)
+        return is_idempotent_method(req->method);
+
+    return 0;
+}
+
+static mhttp_error perform_once(const mhttp_request *req, const char *start_url, int64_t total_deadline, mhttp_response *res)
 {
     mhttp_error e = MHTTP_OK;
     mh_message msg;
@@ -267,7 +608,6 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
     const char **safe_headers = NULL;
     int crossed_origin = 0;
     char *url;
-    int64_t total_deadline;
     int connect_timeout_ms;
     int stall_timeout_ms;
     int max_redirects;
@@ -286,8 +626,6 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
     stall_timeout_ms = req->timeout_ms;
 
     max_redirects = req->max_redirects > 0 ? req->max_redirects : DEFAULT_MAX_REDIRECTS;
-
-    total_deadline = req->total_timeout_ms > 0 ? mh_now_ms() + req->total_timeout_ms : INT64_MAX;
 
     url = mh_strdup(start_url);
     if (!url)
@@ -428,9 +766,73 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
         free(res->body);
         res->body = NULL;
         res->body_len = 0;
-        return e;
     }
-    return finalize(res);
+    return e;
+}
+
+static mhttp_error perform_url(const mhttp_request *req, const char *start_url, mhttp_response *res)
+{
+    int64_t total_deadline = req->total_timeout_ms > 0 ? mh_now_ms() + req->total_timeout_ms : INT64_MAX;
+    int max_retries = req->max_retries > 0 ? req->max_retries : 0;
+    mhttp_error e;
+
+    if (max_retries == 0)
+    {
+        e = perform_once(req, start_url, total_deadline, res);
+        return e ? e : finalize(res);
+    }
+
+    for (int attempt = 0;; attempt++)
+    {
+        mhttp_request attempt_req = *req;
+        retry_guard_ctx guard = {0};
+        int delay_ms;
+        int sleep_rc;
+
+        guard.orig_req = req;
+        guard.res = res;
+        guard.retries_left = max_retries - attempt;
+
+        if (req->on_read)
+        {
+            guard.orig_read = req->on_read;
+            guard.orig_read_user = req->on_read_user;
+            attempt_req.on_read = guarded_on_read;
+            attempt_req.on_read_user = &guard;
+        }
+        if (req->on_data)
+        {
+            guard.orig_data = req->on_data;
+            guard.orig_data_user = req->on_data_user;
+            attempt_req.on_data = guarded_on_data;
+            attempt_req.on_data_user = &guard;
+        }
+        if (req->on_progress)
+        {
+            guard.orig_progress = req->on_progress;
+            guard.orig_progress_user = req->on_progress_user;
+            attempt_req.on_progress = guarded_on_progress;
+            attempt_req.on_progress_user = &guard;
+        }
+
+        e = perform_once(&attempt_req, start_url, total_deadline, res);
+
+        if (!should_retry(req, e, res, &guard))
+            return e ? e : finalize(res);
+
+        delay_ms = compute_retry_delay_ms(req, res, attempt);
+        sleep_rc = sleep_interruptible(req, delay_ms, total_deadline);
+
+        if (sleep_rc <= 0)
+        {
+            mhttp_response_free(res);
+            if (sleep_rc == 0)
+                return mh_fail(res, MHTTP_ERR_CANCELLED, "operation cancelled");
+            return mh_fail(res, MHTTP_ERR_TIMEOUT, "request timed out");
+        }
+
+        mhttp_response_free(res);
+    }
 }
 
 static int has_scheme(const char *url)

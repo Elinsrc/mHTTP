@@ -22,6 +22,23 @@ int64_t mh_now_ms(void)
 #endif
 }
 
+void mh_sleep_ms(int ms)
+{
+    if (ms <= 0)
+        return;
+
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec req, rem;
+    req.tv_sec = ms / 1000;
+    req.tv_nsec = (long)(ms % 1000) * 1000000L;
+
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR)
+        req = rem;
+#endif
+}
+
 int mh_net_init(void)
 {
 #ifdef _WIN32

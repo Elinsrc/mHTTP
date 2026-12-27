@@ -84,6 +84,7 @@ static inline void mh_mutex_unlock(mh_mutex *m)
 #endif
 
 int64_t mh_now_ms(void);
+void mh_sleep_ms(int ms);
 
 int  mh_net_init(void);
 void mh_net_cleanup(void);

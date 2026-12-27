@@ -11,6 +11,7 @@ TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), and response
 - Transparent `gzip`, `deflate`, `br` (Brotli) and `zstd` (Zstandard) decompression
 - Streaming request uploads (fixed `Content-Length` or `Transfer-Encoding: chunked`)
 - Redirects (301, 302, 303, 307, 308) with a configurable limit
+- Automatic retries with `Retry-After` (seconds or HTTP-date) and exponential backoff with jitter
 - Connect timeout, idle/stall timeout, a total timeout for the whole request and cancellation
 - Keep-alive & Cookie Jar: sessions reuse connections (including TLS) and optionally manage RFC 6265 cookies with Netscape `cookies.txt` persistence
 - Proxies: `http://`, `https://` (TLS-to-proxy and TLS-in-TLS), `socks5://` and `socks5h://` with authentication, `CONNECT` tunnels, `http_proxy` / `https_proxy` / `all_proxy` / `no_proxy`
@@ -71,6 +72,8 @@ Options:
   -s                     Do not show the download progress bar
   -v, --verbose          Show connection, TLS and transfer details during download
   --no-decompress        Ask for identity encoding and do not decompress responses
+  --retry N              Retry transient errors and 429/502/503/504 up to N times
+  --retry-delay MS       Initial retry backoff delay in ms (default: 500)
   --cacert FILE          Path to CA bundle file
   -m SEC                 Idle/stall timeout in seconds (0 = no limit, default: 30)
   --max-time SEC         Limit for the whole transfer in seconds (0 = no limit)
@@ -111,6 +114,9 @@ printf 'hello' | mhttp-cli -X POST -T - https://example.com/upload
 # Store cookies across redirects and reuse them in the next call
 mhttp-cli -L -c cookies.txt "https://httpbin.org/cookies/set?session=xyz"
 mhttp-cli -b cookies.txt https://httpbin.org/cookies
+
+# Retry transient errors or 429/502/503/504 responses up to 3 times
+mhttp-cli --retry 3 --retry-delay 500 https://example.com/api
 ```
 
 ## Library usage
@@ -259,6 +265,19 @@ mhttp_session_free(session);
 ```
 
 When enabled, `Set-Cookie` headers from every response (including intermediate redirects) are stored and matching `Cookie` headers are attached automatically according to domain, path, `Secure`, `Max-Age`/`Expires`, and `__Secure-`/`__Host-` rules. An explicit `Cookie` header passed in `req.headers` overrides the jar for that request. Additional helpers: `mhttp_session_set_cookie()`, `mhttp_session_clear_cookies()`, and `mhttp_session_cookie_count()`.
+
+### Automatic retries
+
+Retries are disabled by default (`max_retries == 0`). Setting `req.max_retries > 0` enables automatic retries for HTTP `429`, `502`, `503`, and `504` responses, DNS/connect failures, and transient I/O errors (`MHTTP_ERR_TIMEOUT`, `MHTTP_ERR_SEND`, `MHTTP_ERR_RECV`, `MHTTP_ERR_IO`) on idempotent methods (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`):
+
+```c
+mhttp_request_init(&req, "https://example.com/api");
+req.max_retries = 3;
+req.retry_delay_ms = 500;     // base exponential backoff (default 500 ms)
+req.retry_max_delay_ms = 30000; // cap for Retry-After and backoff (default 30000 ms)
+```
+
+If the server responds with a `Retry-After` header (either integer seconds or an HTTP-date), mHTTP waits that duration (capped by `retry_max_delay_ms`) instead of computing exponential backoff with ±20% jitter. Delays remain interruptible by `is_cancelled` and respect `total_timeout_ms`. Requests whose streaming `on_read` callback has already been called or whose `on_data` callback has already received body bytes are not retried; error bodies from retryable `429`/`502`/`503`/`504` responses are discarded cleanly without invoking `on_data`.
 
 ### Timeouts
 

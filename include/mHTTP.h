@@ -82,6 +82,13 @@ typedef struct mhttp_request
    int max_redirects;
    int insecure;
 
+   /* Automatic retry settings (disabled when max_retries <= 0).
+      Retries transient network errors (for idempotent methods) and
+      HTTP 429/502/503/504 responses, honoring Retry-After when present */
+   int max_retries;
+   int retry_delay_ms; // base exponential backoff delay in ms (0 = default 500 ms)
+   int retry_max_delay_ms; // cap for Retry-After and backoff in ms (0 = default 30000 ms)
+
    // Bitmask of MHTTP_DECOMPRESS_* flags (MHTTP_DECOMPRESS_ALL by default if supported)
    int accept_decompression;
 
@@ -109,7 +116,7 @@ typedef struct mhttp_request
 
    /* With proxy == NULL, use the http_proxy / https_proxy / all_proxy and
       no_proxy environment variables */
-    int proxy_from_env;
+   int proxy_from_env;
 } mhttp_request;
 
 typedef struct mhttp_response

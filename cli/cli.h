@@ -29,6 +29,8 @@ typedef struct
     int auto_save;
     int force_stdout;
     int no_decompress;
+    int retries;
+    int retry_delay_ms;
     int timeout_sec;
     int max_time_sec;
     const char *proxy;
