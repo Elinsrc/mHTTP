@@ -51,12 +51,13 @@ static int has_header(const char *const *headers, const char *name)
 }
 
 /* Resolves requested decompression flags against the decoders built into the library.
-   Range requests and caller-supplied Accept-Encoding headers opt out so raw bytes stay intact */
+   Range requests opt out so partial byte ranges are never fed into a stream decoder;
+   caller-supplied Accept-Encoding still auto-decompresses unless MHTTP_DECOMPRESS_NONE is set */
 static int effective_encodings(const mhttp_request *req, const mh_message *msg)
 {
     int mask;
 
-    if (!req->accept_decompression || has_header(msg->headers, "Range") || has_header(msg->headers, "Accept-Encoding"))
+    if (!req->accept_decompression || has_header(msg->headers, "Range"))
         return 0;
 
     if (req->accept_decompression == MHTTP_DECOMPRESS_ALL)
@@ -622,30 +623,30 @@ static mh_decoder *decoder_new(mh_encoding enc)
     switch (enc)
     {
 #ifdef MHTTP_WITH_ZLIB
-    case MH_ENC_GZIP:
-    case MH_ENC_DEFLATE:
-        // 15 + 32 accepts both zlib and gzip headers automatically
-        if (!zdecoder_init(d, 15 + 32))
-            goto fail;
-        return d;
+        case MH_ENC_GZIP:
+        case MH_ENC_DEFLATE:
+            // 15 + 32 accepts both zlib and gzip headers automatically
+            if (!zdecoder_init(d, 15 + 32))
+                goto fail;
+            return d;
 #endif
 #ifdef MHTTP_WITH_BROTLI
-    case MH_ENC_BR:
-        d->br = BrotliDecoderCreateInstance(NULL, NULL, NULL);
-        if (!d->br)
-            goto fail;
-        return d;
+        case MH_ENC_BR:
+            d->br = BrotliDecoderCreateInstance(NULL, NULL, NULL);
+            if (!d->br)
+                goto fail;
+            return d;
 #endif
 #ifdef MHTTP_WITH_ZSTD
-    case MH_ENC_ZSTD:
-        d->zstd = ZSTD_createDStream();
-        if (!d->zstd)
-            goto fail;
-        ZSTD_initDStream(d->zstd);
-        return d;
+        case MH_ENC_ZSTD:
+            d->zstd = ZSTD_createDStream();
+            if (!d->zstd)
+                goto fail;
+            ZSTD_initDStream(d->zstd);
+            return d;
 #endif
-    default:
-        break;
+        default:
+            break;
     }
 
 fail:
@@ -680,20 +681,20 @@ static mhttp_error sink_decode(mh_sink *k, const uint8_t *data, size_t n)
     switch (k->dec->enc)
     {
 #ifdef MHTTP_WITH_ZLIB
-    case MH_ENC_GZIP:
-    case MH_ENC_DEFLATE:
-        return sink_zlib(k, data, n);
+        case MH_ENC_GZIP:
+        case MH_ENC_DEFLATE:
+            return sink_zlib(k, data, n);
 #endif
 #ifdef MHTTP_WITH_BROTLI
-    case MH_ENC_BR:
-        return sink_brotli(k, data, n);
+        case MH_ENC_BR:
+            return sink_brotli(k, data, n);
 #endif
 #ifdef MHTTP_WITH_ZSTD
-    case MH_ENC_ZSTD:
-        return sink_zstd(k, data, n);
+        case MH_ENC_ZSTD:
+            return sink_zstd(k, data, n);
 #endif
-    default:
-        return sink_emit(k, data, n);
+        default:
+            return sink_emit(k, data, n);
     }
 }
 

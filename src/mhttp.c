@@ -376,7 +376,8 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
 
         if (redirect_becomes_get(res->status))
         {
-            if (strcmp(msg.method, "HEAD") != 0) msg.method = "GET";
+            if (strcmp(msg.method, "HEAD") != 0)
+                msg.method = "GET";
             msg.body = NULL;
             msg.body_len = 0;
         }
@@ -474,79 +475,147 @@ mhttp_error mhttp_post(const char *url, const char *content_type, const void *bo
     return mhttp_perform(&req, res);
 }
 
-int mhttp_response_header(const mhttp_response *res, const char *name, char *out, size_t outsz)
+static void copy_span(char *dst, size_t dstsz, const char *src, size_t len)
+{
+    size_t n;
+
+    if (!dst || !dstsz)
+        return;
+
+    n = len < dstsz - 1 ? len : dstsz - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+// Walks res->headers line by line without fixed-size stack buffers so long headers are never dropped
+static int next_header_span(const mhttp_response *res, const char **cursor, const char **name_p, size_t *name_len, const char **val_p, size_t *val_len)
 {
     const char *p;
 
-    if (!res || !res->headers || !outsz)
+    if (!res || !res->headers || !cursor)
         return 0;
 
-    p = strchr(res->headers, '\n');
-    while (p && *++p)
+    p = *cursor;
+    if (!p)
+    {
+        p = strchr(res->headers, '\n');
+        if (!p)
+            return 0;
+        p++;
+    }
+
+    while (*p)
     {
         size_t len = strcspn(p, "\n");
-        char line[8192];
+        const char *line_end = p + len;
+        const char *colon = memchr(p, ':', len);
 
-        if (len < sizeof line)
+        *cursor = (*line_end == '\n') ? (line_end + 1) : line_end;
+
+        if (colon && colon > p)
         {
-            const char *value;
-            memcpy(line, p, len);
-            line[len] = 0;
-            if ((value = mh_header_value(line, name)))
-            {
-                snprintf(out, outsz, "%s", value);
-                return 1;
-            }
+            const char *v = colon + 1;
+            const char *vend = line_end;
+
+            while (v < vend && (*v == ' ' || *v == '\t'))
+                v++;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t' || vend[-1] == '\r'))
+                vend--;
+
+            *name_p = p;
+            *name_len = (size_t)(colon - p);
+            *val_p = v;
+            *val_len = (size_t)(vend - v);
+            return 1;
         }
-        p += len;
+
+        p = *cursor;
     }
+
+    *cursor = p;
     return 0;
+}
+
+int mhttp_response_header(const mhttp_response *res, const char *name, char *out, size_t outsz)
+{
+    const char *cursor = NULL;
+    const char *n, *v;
+    size_t nlen, vlen, target_len;
+
+    if (!res || !res->headers || !name || !name[0] || !out || !outsz)
+        return 0;
+
+    target_len = strlen(name);
+
+    while (next_header_span(res, &cursor, &n, &nlen, &v, &vlen))
+    {
+        if (nlen == target_len && mh_ci_ncmp(n, name, nlen) == 0)
+        {
+            copy_span(out, outsz, v, vlen);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+int mhttp_response_header_next(const mhttp_response *res, const char **cursor, char *name, size_t namesz, char *val, size_t valsz)
+{
+    const char *n, *v;
+    size_t nlen, vlen;
+
+    if (!next_header_span(res, cursor, &n, &nlen, &v, &vlen))
+        return 0;
+
+    copy_span(name, namesz, n, nlen);
+    copy_span(val, valsz, v, vlen);
+    return 1;
 }
 
 const char *mhttp_strerror(mhttp_error code)
 {
     switch (code)
     {
-    case MHTTP_OK:
-        return "no error";
-    case MHTTP_ERR_PARAM:
-        return "invalid parameter";
-    case MHTTP_ERR_URL:
-        return "malformed URL";
-    case MHTTP_ERR_NOMEM:
-        return "out of memory";
-    case MHTTP_ERR_DNS:
-        return "DNS resolution failed";
-    case MHTTP_ERR_CONNECT:
-        return "connection failed";
-    case MHTTP_ERR_TLS:
-        return "TLS handshake failed";
-    case MHTTP_ERR_NO_CA:
-        return "no valid CA certificates";
-    case MHTTP_ERR_SEND:
-        return "failed to send request";
-    case MHTTP_ERR_RECV:
-        return "failed to receive response";
-    case MHTTP_ERR_TIMEOUT:
-        return "operation timed out";
-    case MHTTP_ERR_CANCELLED:
-        return "operation cancelled";
-    case MHTTP_ERR_PROTOCOL:
-        return "protocol error";
-    case MHTTP_ERR_TOO_BIG:
-        return "response too large";
-    case MHTTP_ERR_TOO_MANY_REDIRECTS:
-        return "too many redirects";
-    case MHTTP_ERR_WRITE_CB:
-        return "write callback failed";
-    case MHTTP_ERR_HTTP:
-        return "HTTP error status";
-    case MHTTP_ERR_INIT:
-        return "subsystem not initialized";
-    case MHTTP_ERR_IO:
-        return "file I/O error";
-    default:
-        return "unknown error";
+        case MHTTP_OK:
+            return "no error";
+        case MHTTP_ERR_PARAM:
+            return "invalid parameter";
+        case MHTTP_ERR_URL:
+            return "malformed URL";
+        case MHTTP_ERR_NOMEM:
+            return "out of memory";
+        case MHTTP_ERR_DNS:
+            return "DNS resolution failed";
+        case MHTTP_ERR_CONNECT:
+            return "connection failed";
+        case MHTTP_ERR_TLS:
+            return "TLS handshake failed";
+        case MHTTP_ERR_NO_CA:
+            return "no valid CA certificates";
+        case MHTTP_ERR_SEND:
+            return "failed to send request";
+        case MHTTP_ERR_RECV:
+            return "failed to receive response";
+        case MHTTP_ERR_TIMEOUT:
+            return "operation timed out";
+        case MHTTP_ERR_CANCELLED:
+            return "operation cancelled";
+        case MHTTP_ERR_PROTOCOL:
+            return "protocol error";
+        case MHTTP_ERR_TOO_BIG:
+            return "response too large";
+        case MHTTP_ERR_TOO_MANY_REDIRECTS:
+            return "too many redirects";
+        case MHTTP_ERR_WRITE_CB:
+            return "write callback failed";
+        case MHTTP_ERR_HTTP:
+            return "HTTP error status";
+        case MHTTP_ERR_INIT:
+            return "subsystem not initialized";
+        case MHTTP_ERR_IO:
+            return "file I/O error";
+        default:
+            return "unknown error";
     }
 }
 

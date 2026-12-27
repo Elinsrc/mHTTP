@@ -148,6 +148,11 @@ void mhttp_session_free(mhttp_session *session);
 
 int mhttp_response_header(const mhttp_response *res, const char *name, char *out, size_t outsz);
 
+/* Iterates through all response headers, including repeated ones (e.g. Set-Cookie).
+   Set *cursor = NULL before the first call. Returns 1 while headers remain and
+   copies into name/val (either may be NULL), or 0 after the last header */
+int mhttp_response_header_next(const mhttp_response *res, const char **cursor, char *name, size_t namesz, char *val, size_t valsz);
+
 const char *mhttp_tls_version(void);
 const char *mhttp_strerror(mhttp_error code);
 const char *mhttp_ca_download_url(void);
