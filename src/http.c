@@ -721,30 +721,30 @@ static mh_decoder *decoder_new(mh_encoding enc)
     switch (enc)
     {
 #ifdef MHTTP_WITH_ZLIB
-        case MH_ENC_GZIP:
-        case MH_ENC_DEFLATE:
-            // 15 + 32 accepts both zlib and gzip headers automatically
-            if (!zdecoder_init(d, 15 + 32))
-                goto fail;
-            return d;
+    case MH_ENC_GZIP:
+    case MH_ENC_DEFLATE:
+        // 15 + 32 accepts both zlib and gzip headers automatically
+        if (!zdecoder_init(d, 15 + 32))
+            goto fail;
+        return d;
 #endif
 #ifdef MHTTP_WITH_BROTLI
-        case MH_ENC_BR:
-            d->br = BrotliDecoderCreateInstance(NULL, NULL, NULL);
-            if (!d->br)
-                goto fail;
-            return d;
+    case MH_ENC_BR:
+        d->br = BrotliDecoderCreateInstance(NULL, NULL, NULL);
+        if (!d->br)
+            goto fail;
+        return d;
 #endif
 #ifdef MHTTP_WITH_ZSTD
-        case MH_ENC_ZSTD:
-            d->zstd = ZSTD_createDStream();
-            if (!d->zstd)
-                goto fail;
-            ZSTD_initDStream(d->zstd);
-            return d;
+    case MH_ENC_ZSTD:
+        d->zstd = ZSTD_createDStream();
+        if (!d->zstd)
+            goto fail;
+        ZSTD_initDStream(d->zstd);
+        return d;
 #endif
-        default:
-            break;
+    default:
+        break;
     }
 
 fail:
@@ -779,20 +779,20 @@ static mhttp_error sink_decode(mh_sink *k, const uint8_t *data, size_t n)
     switch (k->dec->enc)
     {
 #ifdef MHTTP_WITH_ZLIB
-        case MH_ENC_GZIP:
-        case MH_ENC_DEFLATE:
-            return sink_zlib(k, data, n);
+    case MH_ENC_GZIP:
+    case MH_ENC_DEFLATE:
+        return sink_zlib(k, data, n);
 #endif
 #ifdef MHTTP_WITH_BROTLI
-        case MH_ENC_BR:
-            return sink_brotli(k, data, n);
+    case MH_ENC_BR:
+        return sink_brotli(k, data, n);
 #endif
 #ifdef MHTTP_WITH_ZSTD
-        case MH_ENC_ZSTD:
-            return sink_zstd(k, data, n);
+    case MH_ENC_ZSTD:
+        return sink_zstd(k, data, n);
 #endif
-        default:
-            return sink_emit(k, data, n);
+    default:
+        return sink_emit(k, data, n);
     }
 }
 
@@ -1030,6 +1030,45 @@ static int can_keep(const mh_conn *c, const mh_head *h, const mh_message *msg, i
     return !had_body || h->chunked || h->content_length >= 0;
 }
 
+static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++)
+    {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t fnv1a_str(uint64_t h, const char *s)
+{
+    h = fnv1a_bytes(h, s ? s : "", s ? strlen(s) + 1 : 1);
+    return h;
+}
+
+// Separates pooled TLS connections that use different client certs or SPKI pins
+static uint64_t tls_identity_hash(const mhttp_request *req)
+{
+    uint64_t h = 14695981039346656037ULL;
+
+    h = fnv1a_str(h, req->client_cert_path);
+    h = fnv1a_str(h, req->client_key_path);
+    if (req->client_cert_pem)
+    {
+        size_t len = req->client_cert_pem_len ? req->client_cert_pem_len : strlen((const char *)req->client_cert_pem);
+        h = fnv1a_bytes(h, req->client_cert_pem, len);
+    }
+    if (req->client_key_pem)
+    {
+        size_t len = req->client_key_pem_len ? req->client_key_pem_len : strlen((const char *)req->client_key_pem);
+        h = fnv1a_bytes(h, req->client_key_pem, len);
+    }
+    h = fnv1a_str(h, req->client_key_password);
+    h = fnv1a_str(h, req->pinned_public_key);
+    return h;
+}
+
 static void make_key(char *key, size_t size, const mh_url *url, const mh_route *r, const mhttp_request *req)
 {
     int proxy_tls = r->proxy && r->proxy->scheme == MH_SCHEME_HTTPS;
@@ -1037,7 +1076,7 @@ static void make_key(char *key, size_t size, const mh_url *url, const mh_route *
     if (is_http_proxy(r) && !url->https)
         snprintf(key, size, "proxy|%d|%s|%d", (int)r->proxy->scheme, r->proxy->hostport, proxy_tls && req->insecure); // one HTTP(S) proxy connection serves every plain HTTP host
     else
-        snprintf(key, size, "%d|%s|%d|%d|%s", url->https, url->hostport, (url->https || proxy_tls) && req->insecure, r->proxy ? (int)r->proxy->scheme : 0, r->proxy ? r->proxy->hostport : "-");
+        snprintf(key, size, "%d|%016llx|%s|%d|%d|%s", url->https, url->https ? (unsigned long long)tls_identity_hash(req) : 0ULL, url->hostport, (url->https || proxy_tls) && req->insecure, r->proxy ? (int)r->proxy->scheme : 0, r->proxy ? r->proxy->hostport : "-");
 }
 
 static mhttp_error open_connection(mh_conn *c, const mh_url *url, const mh_route *route, int64_t connect_deadline)

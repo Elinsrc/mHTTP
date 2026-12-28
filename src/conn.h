@@ -9,7 +9,9 @@
 #include "url.h"
 
 #include <mbedtls/build_info.h>
+#include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/x509_crt.h>
 
 struct mh_ca;
 
@@ -19,6 +21,8 @@ typedef struct
     int init;
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config  conf;
+    mbedtls_x509_crt    client_cert;
+    mbedtls_pk_context  client_key;
     struct mh_ca *ca; // CA bundle the TLS configuration points into
 } mh_tls_ctx;
 

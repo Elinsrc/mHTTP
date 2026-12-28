@@ -25,35 +25,39 @@ void print_usage(void)
         "Usage: mhttp-cli [options] URL\n"
         "\n"
         "Options:\n"
-        "  -X METHOD         HTTP method (GET, POST, PUT, DELETE, etc.)\n"
-        "  -I, --head        Fetch HTTP headers only (same as -X HEAD -i)\n"
-        "  -H \"N: V\"         Extra HTTP header (can be repeated, max %d)\n"
-        "  -d DATA           Request body data (sets default method to POST)\n"
-        "  -T FILE           Upload FILE (streamed; \"-\" for stdin, default method PUT)\n"
-        "  -b, --cookie ARG  Send cookies from \"NAME=VAL; ...\" string or Netscape file\n"
+        "  -X METHOD            HTTP method (GET, POST, PUT, DELETE, etc.)\n"
+        "  -I, --head           Fetch HTTP headers only (same as -X HEAD -i)\n"
+        "  -H \"N: V\"            Extra HTTP header (can be repeated, max %d)\n"
+        "  -d DATA              Request body data (sets default method to POST)\n"
+        "  -T FILE              Upload FILE (streamed; \"-\" for stdin, default method PUT)\n"
+        "  -b, --cookie ARG     Send cookies from \"NAME=VAL; ...\" string or Netscape file\n"
         "  -c, --cookie-jar FILE  Save received cookies to FILE in Netscape format\n"
-        "  -o FILE           Write response body to FILE\n"
-        "  -O                Save to a file using the remote file name (from\n"
-        "                    Content-Disposition or the URL path); cannot be\n"
-        "                    combined with -o or -C\n"
-        "  -C                Resume/continue a partially downloaded FILE (requires -o)\n"
-        "  --stdout          Never auto-save, always print the body to stdout\n"
-        "  -L                Follow HTTP redirects\n"
-        "  -k, --insecure    Do not verify TLS certificates (at your own risk)\n"
-        "  -i                Include HTTP response headers in output\n"
-        "  -s                Do not show the download progress bar\n"
-        "  -v, --verbose     Show connection, TLS and transfer details during download\n"
-        "  --no-decompress   Ask for identity encoding and do not decompress responses\n"
-        "  --retry N         Retry transient errors and 429/502/503/504 up to N times\n"
-        "  --retry-delay MS  Initial retry backoff delay in ms (default: 500)\n"
-        "  --cacert FILE     Path to CA bundle file\n"
-        "  -m SEC            Idle/stall timeout in seconds (0 = no limit, default: 30)\n"
-        "  --max-time SEC    Limit for the whole transfer in seconds (0 = no limit)\n"
-        "  -x, --proxy URL   Proxy URL: http://, https://, socks5:// or socks5h://\n"
-        "                    (e.g. socks5h://user:pass@host:1080, \"\" = no proxy);\n"
-        "                    http_proxy, https_proxy, all_proxy and no_proxy are used by default\n"
-        "  -h, --help        Show this help text and exit\n"
-        "  -V, --version     Show version and library details and exit\n"
+        "  -o FILE              Write response body to FILE\n"
+        "  -O                   Save to a file using the remote file name (from\n"
+        "                       Content-Disposition or the URL path); cannot be\n"
+        "                       combined with -o or -C\n"
+        "  -C                   Resume/continue a partially downloaded FILE (requires -o)\n"
+        "  --stdout             Never auto-save, always print the body to stdout\n"
+        "  -L                   Follow HTTP redirects\n"
+        "  -k, --insecure       Do not verify TLS certificates (at your own risk)\n"
+        "  -i                   Include HTTP response headers in output\n"
+        "  -s                   Do not show the download progress bar\n"
+        "  -v, --verbose        Show connection, TLS and transfer details during download\n"
+        "  --no-decompress      Ask for identity encoding and do not decompress responses\n"
+        "  --retry N            Retry transient errors and 429/502/503/504 up to N times\n"
+        "  --retry-delay MS     Initial retry backoff delay in ms (default: 500)\n"
+        "  --cacert FILE        Path to CA bundle file\n"
+        "  --cert FILE          Client certificate file (PEM/DER) for mTLS\n"
+        "  --key FILE           Client private key file (defaults to --cert if omitted)\n"
+        "  --key-pass PASS      Passphrase for encrypted client private key\n"
+        "  --pinnedpubkey PIN   SPKI pin(s) as \"sha256//<base64>[;sha256//...]\"\n"
+        "  -m SEC               Idle/stall timeout in seconds (0 = no limit, default: 30)\n"
+        "  --max-time SEC       Limit for the whole transfer in seconds (0 = no limit)\n"
+        "  -x, --proxy URL      Proxy URL: http://, https://, socks5:// or socks5h://\n"
+        "                       (e.g. socks5h://user:pass@host:1080, \"\" = no proxy);\n"
+        "                       http_proxy, https_proxy, all_proxy and no_proxy are used by default\n"
+        "  -h, --help           Show this help text and exit\n"
+        "  -V, --version        Show version and library details and exit\n"
         "\n"
         "If URL is a direct link to a file and stdout is a terminal, the file is\n"
         "saved automatically (like -O); Use --stdout to print to the terminal\n"
@@ -178,6 +182,30 @@ int parse_args(int argc, char **argv, cli_options *opts)
                 return -1;
             opts->ca_file = argv[i];
         }
+        else if (!strcmp(arg, "--cert"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->client_cert = argv[i];
+        }
+        else if (!strcmp(arg, "--key"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->client_key = argv[i];
+        }
+        else if (!strcmp(arg, "--key-pass"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->client_key_pass = argv[i];
+        }
+        else if (!strcmp(arg, "--pinnedpubkey"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->pinned_public_key = argv[i];
+        }
         else if (!strcmp(arg, "--stdout"))
         {
             opts->force_stdout = 1;
@@ -269,6 +297,11 @@ void fill_request(mhttp_request *req, const cli_options *opts)
     req->total_timeout_ms = opts->max_time_sec > 0 ? opts->max_time_sec * 1000 : 0;
     req->max_retries = opts->retries;
     req->retry_delay_ms = opts->retry_delay_ms;
+
+    req->client_cert_path = opts->client_cert;
+    req->client_key_path = opts->client_key ? opts->client_key : opts->client_cert;
+    req->client_key_password = opts->client_key_pass;
+    req->pinned_public_key = opts->pinned_public_key;
 
     if (opts->no_decompress)
         req->accept_decompression = MHTTP_DECOMPRESS_NONE;

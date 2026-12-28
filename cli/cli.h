@@ -16,6 +16,10 @@ typedef struct
     const char *data;
     const char *method;
     const char *ca_file;
+    const char *client_cert;
+    const char *client_key;
+    const char *client_key_pass;
+    const char *pinned_public_key;
     const char *cookie_in;
     const char *cookie_out;
     const char *headers[MAX_HEADERS + 1];

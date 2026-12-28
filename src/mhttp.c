@@ -215,13 +215,57 @@ static int valid_header(const char *h)
     return 1;
 }
 
+static int valid_pinned_keys(const char *pins)
+{
+    const char *p = pins;
+    int count = 0;
+
+    while (*p)
+    {
+        const char *semi = strchr(p, ';');
+        const char *end = semi ? semi : p + strlen(p);
+
+        while (p < end && (*p == ' ' || *p == '\t'))
+            p++;
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
+            end--;
+
+        if (end > p)
+        {
+            if ((size_t)(end - p) <= 8 || strncmp(p, "sha256//", 8) != 0)
+                return 0;
+            count++;
+        }
+
+        p = semi ? semi + 1 : end;
+    }
+
+    return count > 0;
+}
+
 static mhttp_error validate_request(const mhttp_request *req, mhttp_response *res)
 {
+    int has_cert, has_key;
+
     if (req->method && !valid_method(req->method))
         return mh_fail(res, MHTTP_ERR_PARAM, "invalid HTTP method");
 
     if (req->body && req->on_read)
         return mh_fail(res, MHTTP_ERR_PARAM, "cannot set both body and on_read");
+
+    if (req->client_cert_path && req->client_cert_pem)
+        return mh_fail(res, MHTTP_ERR_PARAM, "cannot set both client_cert_path and client_cert_pem");
+
+    if (req->client_key_path && req->client_key_pem)
+        return mh_fail(res, MHTTP_ERR_PARAM, "cannot set both client_key_path and client_key_pem");
+
+    has_cert = (req->client_cert_path != NULL || req->client_cert_pem != NULL);
+    has_key = (req->client_key_path != NULL || req->client_key_pem != NULL);
+    if (has_cert != has_key)
+        return mh_fail(res, MHTTP_ERR_PARAM, "client certificate requires both cert and key");
+
+    if (req->pinned_public_key && req->pinned_public_key[0] && !valid_pinned_keys(req->pinned_public_key))
+        return mh_fail(res, MHTTP_ERR_PARAM, "invalid pinned_public_key; expected sha256//<base64>");
 
     for (size_t i = 0; req->headers && req->headers[i]; i++)
     {

@@ -6,7 +6,7 @@ TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), and response
 
 ## Features
 
-- HTTP and HTTPS (TLS 1.2 / 1.3, certificate verification)
+- HTTP and HTTPS (TLS 1.2 / 1.3, certificate verification, mTLS client certificates, SPKI SHA-256 public key pinning)
 - `Content-Length`, chunked and read-until-close response bodies
 - Transparent `gzip`, `deflate`, `br` (Brotli) and `zstd` (Zstandard) decompression
 - Streaming request uploads (fixed `Content-Length` or `Transfer-Encoding: chunked`)
@@ -75,6 +75,10 @@ Options:
   --retry N              Retry transient errors and 429/502/503/504 up to N times
   --retry-delay MS       Initial retry backoff delay in ms (default: 500)
   --cacert FILE          Path to CA bundle file
+  --cert FILE            Client TLS certificate file (PEM or DER)
+  --key FILE             Client private key file (defaults to --cert if omitted)
+  --key-pass PASS        Password for encrypted client private key
+  --pinnedpubkey PIN     Require peer SPKI SHA-256 pin ("sha256//<b64>;...")
   -m SEC                 Idle/stall timeout in seconds (0 = no limit, default: 30)
   --max-time SEC         Limit for the whole transfer in seconds (0 = no limit)
   -x, --proxy URL        Proxy URL: http://, https://, socks5:// or socks5h://
@@ -117,6 +121,10 @@ mhttp-cli -b cookies.txt https://httpbin.org/cookies
 
 # Retry transient errors or 429/502/503/504 responses up to 3 times
 mhttp-cli --retry 3 --retry-delay 500 https://example.com/api
+
+# Mutual TLS (client certificate) and SPKI SHA-256 public key pinning
+mhttp-cli --cacert ca.crt --cert client.crt --key client.key https://api.example.com
+mhttp-cli --pinnedpubkey "sha256//FgTQKWduJzm+EU9DWM6ND0SAfAZX/4FkKyqoM34Nqzw=" https://httpbin.org/get
 ```
 
 ## Library usage
@@ -243,7 +251,7 @@ for (int i = 0; i < 10; i++)
 mhttp_session_free(session); // before mhttp_global_cleanup()
 ```
 
-A session keeps up to 8 idle connections for 30 seconds each. A connection that the server closed in the meantime is detected and replaced. If a kept connection breaks before the server answered with a single byte, the request is repeated once on a new connection, unless it is a `POST` or `PATCH` whose request was already sent or a streaming upload where `on_read` has already been invoked. A session can be shared by several threads: each request takes a connection for itself, so no two threads ever use the same one.
+A session keeps up to 8 idle connections for 30 seconds each. Pooled connections are isolated by target origin, proxy configuration, client certificate identity, and public key pin. A connection that the server closed in the meantime is detected and replaced. If a kept connection breaks before the server answered with a single byte, the request is repeated once on a new connection, unless it is a `POST` or `PATCH` whose request was already sent or a streaming upload where `on_read` has already been invoked. A session can be shared by several threads: each request takes a connection for itself, so no two threads ever use the same one.
 
 ### Cookies
 
@@ -273,7 +281,7 @@ Retries are disabled by default (`max_retries == 0`). Setting `req.max_retries >
 ```c
 mhttp_request_init(&req, "https://example.com/api");
 req.max_retries = 3;
-req.retry_delay_ms = 500;     // base exponential backoff (default 500 ms)
+req.retry_delay_ms = 500; // base exponential backoff (default 500 ms)
 req.retry_max_delay_ms = 30000; // cap for Retry-After and backoff (default 30000 ms)
 ```
 
@@ -311,7 +319,7 @@ Always call `mhttp_response_free()`, even after an error.
 - `user:password@host` in a URL is sent as Basic authentication to that origin only, and dropped when a redirect leaves it.
 - Control characters in the host, the method or a header (for example CR/LF) are rejected, so they cannot be used to inject headers or requests.
 
-## TLS certificates
+## TLS certificates, mTLS and key pinning
 
 HTTPS requests verify the server certificate by default. Load trusted CA certificates once after `mhttp_global_init()`:
 
@@ -321,6 +329,29 @@ HTTPS requests verify the server certificate by default. Load trusted CA certifi
 `mhttp_ca_update(path, max_age_sec)` keeps a cached bundle in `path` and refreshes it from `https://curl.se/ca/cacert.pem` when it is older than `max_age_sec`. The download itself is always verified: it needs a CA bundle that is already loaded (system store or an older cached file), and mHTTP never fetches trust anchors over an unverified connection.
 
 If no certificates are loaded, HTTPS requests fail with `MHTTP_ERR_NO_CA`. Verification can be disabled with `req.insecure = 1` (or `--insecure` in the CLI) **at your own risk**: the connection can then be intercepted or modified by anyone on the network.
+
+### Client certificates (mTLS)
+
+To authenticate the client with a TLS certificate and private key, supply either file paths or in-memory buffers (PEM or DER, auto-detected):
+
+```c
+mhttp_request_init(&req, "https://mtls.example.com/api");
+req.client_cert_path = "client.crt";
+req.client_key_path = "client.key"; // optional if combined in client_cert_path
+req.client_key_password = "secret"; // optional, for encrypted keys
+```
+
+For in-memory credentials, set `req.client_cert_pem` / `req.client_cert_pem_len` and `req.client_key_pem` / `req.client_key_pem_len` (when using PEM strings, include the terminating NUL or pass `strlen(...)`, and do not mix path and buffer fields for the same credential).
+
+### Public key pinning
+
+To restrict the server's public key to known SHA-256 SPKI hashes, set `req.pinned_public_key`:
+
+```c
+req.pinned_public_key = "sha256//<base64-primary>;sha256//<base64-backup>";
+```
+
+The pin is matched against the SHA-256 digest of the peer certificate's SubjectPublicKeyInfo (DER-encoded). If none of the `;`-separated pins match, the handshake fails with `MHTTP_ERR_TLS_PIN`.
 
 ## Thread safety
 

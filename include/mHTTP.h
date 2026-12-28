@@ -82,6 +82,21 @@ typedef struct mhttp_request
    int max_redirects;
    int insecure;
 
+   /* Client certificate and private key for mutual TLS (mTLS).
+      Provide either file paths or in-memory PEM/DER buffers (for PEM strings,
+      len == 0 uses strlen). Password is optional for unencrypted keys */
+   const char *client_cert_path;
+   const char *client_key_path;
+   const void *client_cert_pem;
+   size_t client_cert_pem_len;
+   const void *client_key_pem;
+   size_t client_key_pem_len;
+   const char *client_key_password;
+
+   /* Semicolon-separated SPKI SHA-256 pins for the server leaf certificate:
+      "sha256//<base64>[;sha256//<base64>...]" */
+   const char *pinned_public_key;
+
    /* Automatic retry settings (disabled when max_retries <= 0).
       Retries transient network errors (for idempotent methods) and
       HTTP 429/502/503/504 responses, honoring Retry-After when present */
