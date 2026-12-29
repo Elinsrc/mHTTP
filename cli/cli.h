@@ -7,6 +7,7 @@
 #include "mHTTP.h"
 
 #define MAX_HEADERS 32
+#define MAX_RESOLVES 32
 
 typedef struct
 {
@@ -24,6 +25,8 @@ typedef struct
     const char *cookie_out;
     const char *headers[MAX_HEADERS + 1];
     int num_headers;
+    const char *resolves[MAX_RESOLVES + 1];
+    int num_resolves;
     int insecure;
     int follow_redirects;
     int show_headers;

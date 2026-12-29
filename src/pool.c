@@ -9,8 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MH_POOL_SLOTS    8
-#define MH_POOL_IDLE_MS  30000
+#define MH_POOL_SLOTS 8
+#define MH_POOL_IDLE_MS 30000
+#define MH_DNS_CACHE_SLOTS 32
 
 struct mhttp_session
 {
@@ -22,6 +23,15 @@ struct mhttp_session
         char key[MH_POOL_KEY_MAX];
         int64_t since;
     } slot[MH_POOL_SLOTS];
+
+    struct
+    {
+        int used;
+        char host[256];
+        int port;
+        mh_addr_list addrs;
+        int64_t expires_at;
+    } dns[MH_DNS_CACHE_SLOTS];
 
     mh_cookie_jar jar;
 };
@@ -54,6 +64,107 @@ void mhttp_session_free(mhttp_session *s)
     mh_cookie_jar_free(&s->jar);
     mh_mutex_destroy(&s->lock);
     free(s);
+}
+
+void mhttp_session_clear_dns(mhttp_session *s)
+{
+    if (!s)
+        return;
+
+    mh_mutex_lock(&s->lock);
+    memset(s->dns, 0, sizeof s->dns);
+    mh_mutex_unlock(&s->lock);
+}
+
+int mh_dns_cache_get(mhttp_session *s, const char *host, int port, mh_addr_list *out)
+{
+    int64_t now;
+    int found = 0;
+
+    if (!s || !host || !out)
+        return 0;
+
+    now = mh_now_ms();
+    mh_mutex_lock(&s->lock);
+
+    for (int i = 0; i < MH_DNS_CACHE_SLOTS; i++)
+    {
+        if (!s->dns[i].used)
+            continue;
+
+        if (now >= s->dns[i].expires_at)
+        {
+            s->dns[i].used = 0;
+            continue;
+        }
+
+        if (s->dns[i].port == port && mh_ci_ncmp(s->dns[i].host, host, sizeof s->dns[i].host) == 0)
+        {
+            *out = s->dns[i].addrs;
+            found = 1;
+            break;
+        }
+    }
+
+    mh_mutex_unlock(&s->lock);
+    return found;
+}
+
+void mh_dns_cache_put(mhttp_session *s, const char *host, int port, const mh_addr_list *list, int ttl_ms)
+{
+    int64_t now;
+    int target = -1, oldest = 0;
+
+    if (!s || !host || !list || list->count <= 0 || ttl_ms <= 0 || strlen(host) >= sizeof s->dns[0].host)
+        return;
+
+    now = mh_now_ms();
+    mh_mutex_lock(&s->lock);
+
+    for (int i = 0; i < MH_DNS_CACHE_SLOTS; i++)
+    {
+        if (s->dns[i].used && s->dns[i].port == port && mh_ci_ncmp(s->dns[i].host, host, sizeof s->dns[i].host) == 0)
+        {
+            target = i;
+            break;
+        }
+
+        if (!s->dns[i].used || now >= s->dns[i].expires_at)
+        {
+            s->dns[i].used = 0;
+            if (target < 0)
+                target = i;
+        }
+        else if (s->dns[i].expires_at < s->dns[oldest].expires_at || !s->dns[oldest].used)
+        {
+            oldest = i;
+        }
+    }
+
+    if (target < 0)
+        target = oldest;
+
+    s->dns[target].used = 1;
+    memcpy(s->dns[target].host, host, strlen(host) + 1);
+    s->dns[target].port = port;
+    s->dns[target].addrs = *list;
+    s->dns[target].expires_at = now + ttl_ms;
+
+    mh_mutex_unlock(&s->lock);
+}
+
+void mh_dns_cache_invalidate(mhttp_session *s, const char *host, int port)
+{
+    if (!s || !host)
+        return;
+
+    mh_mutex_lock(&s->lock);
+    for (int i = 0; i < MH_DNS_CACHE_SLOTS; i++)
+    {
+        if (s->dns[i].used && s->dns[i].port == port && mh_ci_ncmp(s->dns[i].host, host, sizeof s->dns[i].host) == 0)
+            s->dns[i].used = 0;
+    }
+    mh_mutex_unlock(&s->lock);
 }
 
 mh_conn *mh_pool_take(mhttp_session *s, const char *key)

@@ -13,7 +13,22 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
+#define MH_DNS_MAX_ADDRS 16
+
 struct mh_ca;
+
+typedef struct
+{
+    struct sockaddr_storage addr;
+    socklen_t len;
+    int family;
+} mh_addr_entry;
+
+typedef struct
+{
+    mh_addr_entry items[MH_DNS_MAX_ADDRS];
+    int count;
+} mh_addr_list;
 
 typedef struct
 {
@@ -57,6 +72,12 @@ mhttp_error mh_conn_wait(mh_conn *c, int for_write, int64_t deadline);
 
 // Resolves host to a raw 4-byte IPv4 or 16-byte IPv6 address (numeric_only skips DNS)
 mhttp_error mh_conn_resolve_ip(const char *host, int numeric_only, uint8_t *addr, size_t *addr_len);
+
+// Resolves host:port using overrides, session DNS cache and cancellable async DNS
+mhttp_error mh_conn_resolve_ip_for(mh_conn *c, const char *host, int port, int64_t deadline, uint8_t *addr, size_t *addr_len);
+
+// 1 if entry matches "HOST:PORT:ADDR[,ADDR...]" with valid numeric IP addresses
+int mh_resolve_entry_valid(const char *entry);
 
 void mh_conn_set_deadline(mh_conn *c, int64_t deadline);
 

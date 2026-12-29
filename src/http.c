@@ -1069,14 +1069,29 @@ static uint64_t tls_identity_hash(const mhttp_request *req)
     return h;
 }
 
+// Separates pooled connections when custom --resolve overrides differ
+static uint64_t resolve_hash(const mhttp_request *req)
+{
+    uint64_t h = 14695981039346656037ULL;
+
+    if (!req || !req->resolve)
+        return 0;
+
+    for (size_t i = 0; req->resolve[i]; i++)
+        h = fnv1a_str(h, req->resolve[i]);
+
+    return h;
+}
+
 static void make_key(char *key, size_t size, const mh_url *url, const mh_route *r, const mhttp_request *req)
 {
     int proxy_tls = r->proxy && r->proxy->scheme == MH_SCHEME_HTTPS;
+    unsigned long long rhash = (unsigned long long)resolve_hash(req);
 
     if (is_http_proxy(r) && !url->https)
-        snprintf(key, size, "proxy|%d|%s|%d", (int)r->proxy->scheme, r->proxy->hostport, proxy_tls && req->insecure); // one HTTP(S) proxy connection serves every plain HTTP host
+        snprintf(key, size, "proxy|%016llx|%d|%s|%d", rhash, (int)r->proxy->scheme, r->proxy->hostport, proxy_tls && req->insecure); // one HTTP(S) proxy connection serves every plain HTTP host
     else
-        snprintf(key, size, "%d|%016llx|%s|%d|%d|%s", url->https, url->https ? (unsigned long long)tls_identity_hash(req) : 0ULL, url->hostport, (url->https || proxy_tls) && req->insecure, r->proxy ? (int)r->proxy->scheme : 0, r->proxy ? r->proxy->hostport : "-");
+        snprintf(key, size, "%d|%016llx|%016llx|%s|%d|%d|%s", url->https, url->https ? (unsigned long long)tls_identity_hash(req) : 0ULL, rhash, url->hostport, (url->https || proxy_tls) && req->insecure, r->proxy ? (int)r->proxy->scheme : 0, r->proxy ? r->proxy->hostport : "-");
 }
 
 static mhttp_error open_connection(mh_conn *c, const mh_url *url, const mh_route *route, int64_t connect_deadline)

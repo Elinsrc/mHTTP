@@ -46,6 +46,7 @@ void print_usage(void)
         "  --no-decompress      Ask for identity encoding and do not decompress responses\n"
         "  --retry N            Retry transient errors and 429/502/503/504 up to N times\n"
         "  --retry-delay MS     Initial retry backoff delay in ms (default: 500)\n"
+        "  --resolve H:P:ADDR   Override DNS for HOST:PORT with IPv4/IPv6 ADDR[,ADDR...]\n"
         "  --cacert FILE        Path to CA bundle file\n"
         "  --cert FILE          Client certificate file (PEM/DER) for mTLS\n"
         "  --key FILE           Client private key file (defaults to --cert if omitted)\n"
@@ -111,6 +112,18 @@ int parse_args(int argc, char **argv, cli_options *opts)
                 return -2;
             }
             opts->headers[opts->num_headers++] = argv[i];
+        }
+        else if (!strcmp(arg, "--resolve"))
+        {
+            if (++i >= argc)
+                return -1;
+
+            if (opts->num_resolves >= MAX_RESOLVES)
+            {
+                fprintf(stderr, "Error: too many --resolve options (max %d)\n", MAX_RESOLVES);
+                return -2;
+            }
+            opts->resolves[opts->num_resolves++] = argv[i];
         }
         else if (!strcmp(arg, "-d"))
         {
@@ -249,6 +262,7 @@ int parse_args(int argc, char **argv, cli_options *opts)
     }
 
     opts->headers[opts->num_headers] = NULL;
+    opts->resolves[opts->num_resolves] = NULL;
     return opts->url ? 0 : -1;
 }
 
@@ -297,6 +311,7 @@ void fill_request(mhttp_request *req, const cli_options *opts)
     req->total_timeout_ms = opts->max_time_sec > 0 ? opts->max_time_sec * 1000 : 0;
     req->max_retries = opts->retries;
     req->retry_delay_ms = opts->retry_delay_ms;
+    req->resolve = opts->num_resolves ? opts->resolves : NULL;
 
     req->client_cert_path = opts->client_cert;
     req->client_key_path = opts->client_key ? opts->client_key : opts->client_cert;

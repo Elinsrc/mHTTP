@@ -31,9 +31,10 @@ typedef int mh_sock;
 #define MH_INVALID_SOCK (-1)
 #endif
 
-// Mutexes and thread-local storage
+// Mutexes, condition variables and thread-local storage
 #ifdef _WIN32
 typedef SRWLOCK mh_mutex;
+typedef CONDITION_VARIABLE mh_cond;
 #define MH_MUTEX_INIT SRWLOCK_INIT
 static inline void mh_mutex_init(mh_mutex *m)
 {
@@ -59,6 +60,7 @@ static inline void mh_mutex_unlock(mh_mutex *m)
 #else
 #include <pthread.h>
 typedef pthread_mutex_t mh_mutex;
+typedef pthread_cond_t mh_cond;
 #define MH_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
 static inline void mh_mutex_init(mh_mutex *m)
 {
@@ -86,19 +88,27 @@ static inline void mh_mutex_unlock(mh_mutex *m)
 int64_t mh_now_ms(void);
 void mh_sleep_ms(int ms);
 
-int  mh_net_init(void);
+void mh_cond_init(mh_cond *c);
+void mh_cond_destroy(mh_cond *c);
+void mh_cond_signal(mh_cond *c);
+void mh_cond_broadcast(mh_cond *c);
+int mh_cond_wait_ms(mh_cond *c, mh_mutex *m, int timeout_ms);
+int mh_thread_detach(void (*fn)(void *), void *arg);
+
+int mh_net_init(void);
 void mh_net_cleanup(void);
 
-int  mh_last_error(void);
-int  mh_is_wouldblock(int err);
-int  mh_is_inprogress(int err);
+int mh_last_error(void);
+int mh_is_wouldblock(int err);
+int mh_is_inprogress(int err);
 
 void mh_sock_close(mh_sock s);
 void mh_sock_set_nonblock(mh_sock s);
-int  mh_sock_send(mh_sock s, const void *buf, size_t len);
-int  mh_sock_recv(mh_sock s, void *buf, size_t len);
+int mh_sock_send(mh_sock s, const void *buf, size_t len);
+int mh_sock_recv(mh_sock s, void *buf, size_t len);
 
-int  mh_sock_wait(mh_sock s, int for_write, int timeout_ms);
+int mh_sock_wait(mh_sock s, int for_write, int timeout_ms);
+int mh_sock_wait_any(const mh_sock *socks, int count, int for_write, int timeout_ms, int *ready);
 
 void mh_mkdir(const char *path);
 

@@ -339,8 +339,13 @@ mhttp_error mh_proxy_socks5(mh_conn *c, const mh_url *target, const char *proxy_
     }
     else
     {
-        if (mh_conn_resolve_ip(target->host, 0, ip, &ip_len) != MHTTP_OK)
+        e = mh_conn_resolve_ip_for(c, target->host, target->port, c->deadline, ip, &ip_len);
+        if (e != MHTTP_OK)
+        {
+            if (e == MHTTP_ERR_TIMEOUT || e == MHTTP_ERR_CANCELLED)
+                return mh_fail_wait(c->res, e);
             return mh_fail(c->res, MHTTP_ERR_DNS, "cannot resolve host '%s'", target->host);
+        }
         buf[pos++] = (ip_len == 4) ? 0x01 : 0x04;
         memcpy(buf + pos, ip, ip_len);
         pos += ip_len;

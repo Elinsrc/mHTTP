@@ -3,6 +3,7 @@
 
 #include "mHTTP.h"
 #include "ca.h"
+#include "conn.h"
 #include "http.h"
 #include "platform.h"
 #include "pool.h"
@@ -266,6 +267,12 @@ static mhttp_error validate_request(const mhttp_request *req, mhttp_response *re
 
     if (req->pinned_public_key && req->pinned_public_key[0] && !valid_pinned_keys(req->pinned_public_key))
         return mh_fail(res, MHTTP_ERR_PARAM, "invalid pinned_public_key; expected sha256//<base64>");
+
+    for (size_t i = 0; req->resolve && req->resolve[i]; i++)
+    {
+        if (!mh_resolve_entry_valid(req->resolve[i]))
+            return mh_fail(res, MHTTP_ERR_PARAM, "invalid resolve entry: %s", req->resolve[i]);
+    }
 
     for (size_t i = 0; req->headers && req->headers[i]; i++)
     {
@@ -621,7 +628,7 @@ static int guarded_on_progress(int64_t now, int64_t total, void *user)
     if (ctx->retries_left > 0 && is_retryable_status(ctx->res->status))
         return mh_is_cancelled(ctx->orig_req);
 
-    return ctx->orig_progress(now, total, ctx->orig_progress_user);
+return ctx->orig_progress(now, total, ctx->orig_progress_user);
 }
 
 static int should_retry(const mhttp_request *req, mhttp_error e, const mhttp_response *res, const retry_guard_ctx *guard)
@@ -1060,48 +1067,48 @@ const char *mhttp_strerror(mhttp_error code)
 {
     switch (code)
     {
-        case MHTTP_OK:
-            return "no error";
-        case MHTTP_ERR_PARAM:
-            return "invalid parameter";
-        case MHTTP_ERR_URL:
-            return "malformed URL";
-        case MHTTP_ERR_NOMEM:
-            return "out of memory";
-        case MHTTP_ERR_DNS:
-            return "DNS resolution failed";
-        case MHTTP_ERR_CONNECT:
-            return "connection failed";
-        case MHTTP_ERR_TLS:
-            return "TLS handshake failed";
-        case MHTTP_ERR_NO_CA:
-            return "no valid CA certificates";
-        case MHTTP_ERR_SEND:
-            return "failed to send request";
-        case MHTTP_ERR_RECV:
-            return "failed to receive response";
-        case MHTTP_ERR_TIMEOUT:
-            return "operation timed out";
-        case MHTTP_ERR_CANCELLED:
-            return "operation cancelled";
-        case MHTTP_ERR_PROTOCOL:
-            return "protocol error";
-        case MHTTP_ERR_TOO_BIG:
-            return "response too large";
-        case MHTTP_ERR_TOO_MANY_REDIRECTS:
-            return "too many redirects";
-        case MHTTP_ERR_WRITE_CB:
-            return "write callback failed";
-        case MHTTP_ERR_HTTP:
-            return "HTTP error status";
-        case MHTTP_ERR_INIT:
-            return "subsystem not initialized";
-        case MHTTP_ERR_IO:
-            return "file I/O error";
-        case MHTTP_ERR_READ_CB:
-            return "read callback failed";
-        default:
-            return "unknown error";
+    case MHTTP_OK:
+        return "no error";
+    case MHTTP_ERR_PARAM:
+        return "invalid parameter";
+    case MHTTP_ERR_URL:
+        return "malformed URL";
+    case MHTTP_ERR_NOMEM:
+        return "out of memory";
+    case MHTTP_ERR_DNS:
+        return "DNS resolution failed";
+    case MHTTP_ERR_CONNECT:
+        return "connection failed";
+    case MHTTP_ERR_TLS:
+        return "TLS handshake failed";
+    case MHTTP_ERR_NO_CA:
+        return "no valid CA certificates";
+    case MHTTP_ERR_SEND:
+        return "failed to send request";
+    case MHTTP_ERR_RECV:
+        return "failed to receive response";
+    case MHTTP_ERR_TIMEOUT:
+        return "operation timed out";
+    case MHTTP_ERR_CANCELLED:
+        return "operation cancelled";
+    case MHTTP_ERR_PROTOCOL:
+        return "protocol error";
+    case MHTTP_ERR_TOO_BIG:
+        return "response too large";
+    case MHTTP_ERR_TOO_MANY_REDIRECTS:
+        return "too many redirects";
+    case MHTTP_ERR_WRITE_CB:
+        return "write callback failed";
+    case MHTTP_ERR_HTTP:
+        return "HTTP error status";
+    case MHTTP_ERR_INIT:
+        return "subsystem not initialized";
+    case MHTTP_ERR_IO:
+        return "file I/O error";
+    case MHTTP_ERR_READ_CB:
+        return "read callback failed";
+    default:
+        return "unknown error";
     }
 }
 

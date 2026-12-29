@@ -12,6 +12,7 @@ TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), and response
 - Streaming request uploads (fixed `Content-Length` or `Transfer-Encoding: chunked`)
 - Redirects (301, 302, 303, 307, 308) with a configurable limit
 - Automatic retries with `Retry-After` (seconds or HTTP-date) and exponential backoff with jitter
+- Timeout-aware, cancellable async DNS resolution with Happy Eyeballs (RFC 8305) dual-stack racing, session DNS caching and host overrides (`--resolve`)
 - Connect timeout, idle/stall timeout, a total timeout for the whole request and cancellation
 - Keep-alive & Cookie Jar: sessions reuse connections (including TLS) and optionally manage RFC 6265 cookies with Netscape `cookies.txt` persistence
 - Proxies: `http://`, `https://` (TLS-to-proxy and TLS-in-TLS), `socks5://` and `socks5h://` with authentication, `CONNECT` tunnels, `http_proxy` / `https_proxy` / `all_proxy` / `no_proxy`
@@ -79,6 +80,7 @@ Options:
   --key FILE             Client private key file (defaults to --cert if omitted)
   --key-pass PASS        Password for encrypted client private key
   --pinnedpubkey PIN     Require peer SPKI SHA-256 pin ("sha256//<b64>;...")
+  --resolve H:P:ADDR     Resolve HOST:PORT to ADDR[,ADDR...] instead of DNS (max 32)
   -m SEC                 Idle/stall timeout in seconds (0 = no limit, default: 30)
   --max-time SEC         Limit for the whole transfer in seconds (0 = no limit)
   -x, --proxy URL        Proxy URL: http://, https://, socks5:// or socks5h://
@@ -125,6 +127,9 @@ mhttp-cli --retry 3 --retry-delay 500 https://example.com/api
 # Mutual TLS (client certificate) and SPKI SHA-256 public key pinning
 mhttp-cli --cacert ca.crt --cert client.crt --key client.key https://api.example.com
 mhttp-cli --pinnedpubkey "sha256//FgTQKWduJzm+EU9DWM6ND0SAfAZX/4FkKyqoM34Nqzw=" https://httpbin.org/get
+
+# Override DNS for a host:port while preserving SNI and certificate validation
+mhttp-cli --resolve "example.com:443:127.0.0.1" https://example.com/
 ```
 
 ## Library usage
@@ -251,7 +256,7 @@ for (int i = 0; i < 10; i++)
 mhttp_session_free(session); // before mhttp_global_cleanup()
 ```
 
-A session keeps up to 8 idle connections for 30 seconds each. Pooled connections are isolated by target origin, proxy configuration, client certificate identity, and public key pin. A connection that the server closed in the meantime is detected and replaced. If a kept connection breaks before the server answered with a single byte, the request is repeated once on a new connection, unless it is a `POST` or `PATCH` whose request was already sent or a streaming upload where `on_read` has already been invoked. A session can be shared by several threads: each request takes a connection for itself, so no two threads ever use the same one.
+A session keeps up to 8 idle connections for 30 seconds each. Pooled connections are isolated by target origin, proxy configuration, client certificate identity, public key pin, and custom `resolve` overrides. A connection that the server closed in the meantime is detected and replaced. If a kept connection breaks before the server answered with a single byte, the request is repeated once on a new connection, unless it is a `POST` or `PATCH` whose request was already sent or a streaming upload where `on_read` has already been invoked. A session can be shared by several threads: each request takes a connection for itself, so no two threads ever use the same one.
 
 ### Cookies
 
@@ -289,7 +294,20 @@ If the server responds with a `Retry-After` header (either integer seconds or an
 
 ### Timeouts
 
-`timeout_ms` limits how long the connection may stay idle while connecting, sending or receiving. A server that sends one byte every few seconds never trips it, so set `total_timeout_ms` to limit the whole request, including redirects and the body. DNS lookups are not covered by either.
+`timeout_ms` limits how long DNS resolution or the connection may stay idle while connecting, sending or receiving. A server that sends one byte every few seconds never trips it, so set `total_timeout_ms` to limit the whole request, including DNS resolution, redirects and the body. Both timeouts and `is_cancelled` apply to DNS lookups as well as socket I/O.
+
+### DNS, Happy Eyeballs & overrides
+
+- **Async cancellable DNS**: `getaddrinfo()` runs on a background worker thread so `timeout_ms`, `total_timeout_ms`, and `is_cancelled` interrupt stalled lookups cleanly without blocking indefinitely. Numeric IP literals bypass DNS lookup.
+- **Happy Eyeballs (RFC 8305)**: When multiple addresses are returned, IPv6 and IPv4 candidates are interleaved and raced with a 250 ms stagger, using the first socket that connects.
+- **Session DNS cache**: When `req.session` is set, resolved addresses are cached for `req.dns_cache_ttl_ms` milliseconds (`0` = 60,000 ms default, `< 0` disables caching). Cached entries are invalidated automatically if a connect attempt fails, or manually with `mhttp_session_clear_dns(session)`.
+- **Custom overrides (`req.resolve`)**: Pass a `NULL`-terminated array of `"HOST:PORT:ADDR[,ADDR...]"` strings (wildcard `"*"` matches any host) to bypass DNS for specific hosts while keeping the URL hostname for `Host`, SNI, and certificate validation:
+
+```c
+const char *overrides[] = { "api.example.com:443:127.0.0.1", NULL };
+mhttp_request_init(&req, "https://api.example.com/v1/status");
+req.resolve = overrides;
+```
 
 ### Proxies
 
@@ -358,7 +376,7 @@ The pin is matched against the SHA-256 digest of the peer certificate's SubjectP
 mHTTP can be used from any number of threads:
 
 - `mhttp_perform()` and `mhttp_get()` / `mhttp_post()` may run in parallel. Each call needs its own `mhttp_request` and `mhttp_response`.
-- One `mhttp_session` may be shared by all threads. Idle connections are kept in a pool, and a connection is handed to one request at a time; cookie jar reads and updates are serialized internally.
+- One `mhttp_session` may be shared by all threads. Idle connections are kept in a pool, and a connection is handed to one request at a time; cookie jar and DNS cache reads/updates are serialized internally.
 - `mhttp_global_init()` and `mhttp_global_cleanup()` are counted and may be called from several threads. Every successful init needs one cleanup, and the library is shut down by the last one.
 - CA certificates can be replaced while requests are running (`mhttp_set_ca_file()`, `mhttp_set_ca_pem()`, `mhttp_load_system_ca()`, `mhttp_ca_update()`). Requests that are already running keep the bundle they started with.
 
