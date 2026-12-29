@@ -12,6 +12,7 @@ TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), and response
 - Streaming request uploads (fixed `Content-Length` or `Transfer-Encoding: chunked`)
 - Streaming `multipart/form-data` builder for fields, memory buffers, files and custom stream parts
 - Server-Sent Events (SSE) `text/event-stream` parser with `Last-Event-ID` and automatic reconnect
+- WebSockets (`ws://` and `wss://`, RFC 6455): HTTP Upgrade handshake, masked client frames, fragmented message reassembly, `PING`/`PONG`/`CLOSE`, proxy and TLS integration
 - Redirects (301, 302, 303, 307, 308) with a configurable limit
 - Automatic retries with `Retry-After` (seconds or HTTP-date) and exponential backoff with jitter
 - Timeout-aware, cancellable async DNS resolution with Happy Eyeballs (RFC 8305) dual-stack racing, session DNS caching and host overrides (`--resolve`)
@@ -72,6 +73,9 @@ Options:
   -C                     Resume/continue a partially downloaded FILE (requires -o)
   --stdout               Never auto-save, always print the body to stdout
   --sse                  Stream Server-Sent Events (text/event-stream) to stdout
+  --ws                   Connect using WebSocket (auto-enabled for ws:// and wss://)
+  --ws-protocol LIST     Comma-separated Sec-WebSocket-Protocol subprotocols
+  --ws-origin ORIGIN     Origin header value for WebSocket handshake
   -L                     Follow HTTP redirects
   -k, --insecure         Do not verify TLS certificates (at your own risk)
   -i                     Include HTTP response headers in output
@@ -128,6 +132,9 @@ printf 'hello' | mhttp-cli -F "blob=@-;type=text/plain" https://example.com/uplo
 
 # Stream Server-Sent Events (with automatic reconnect using --retry)
 mhttp-cli --sse --retry 3 https://example.com/events
+
+# Interactive or piped WebSocket session (supports /ping, /close, /quit, /send)
+mhttp-cli --ws-protocol "chat" --ws-origin "https://example.com" wss://example.com/ws
 
 # Store cookies across redirects and reuse them in the next call
 mhttp-cli -L -c cookies.txt "https://httpbin.org/cookies/set?session=xyz"
@@ -290,6 +297,39 @@ mhttp_response_free(&res);
 
 `mhttp_sse_perform()` sends `Accept: text/event-stream` and `Cache-Control: no-cache` if not already set in `req.headers`, parses events incrementally (`event:`, multi-line `data:`, `id:`, `retry:`, comments), and when `reconnect` is enabled retries transient failures or closed streams (excluding `204 No Content`) with the latest `Last-Event-ID`. Do not set `req.on_data`.
 
+### WebSockets
+
+```c
+mhttp_ws_options opt;
+mhttp_ws_options_init(&opt);
+opt.subprotocols = "chat";
+opt.origin = "https://example.com";
+
+mhttp_request_init(&req, "wss://example.com/ws");
+mhttp_ws *ws = NULL;
+
+if (mhttp_ws_connect(&req, &opt, &ws, &res) == MHTTP_OK)
+{
+    mhttp_ws_send_text(ws, "hello", 5);
+
+    mhttp_ws_message msg;
+    if (mhttp_ws_recv(ws, &msg, 5000) == MHTTP_OK)
+    {
+        if (msg.opcode == MHTTP_WS_TEXT)
+            printf("%.*s\n", (int)msg.len, (const char *)msg.data);
+        mhttp_ws_message_free(&msg);
+    }
+
+    mhttp_ws_close(ws, 1000, "bye");
+    mhttp_ws_free(ws);
+}
+mhttp_response_free(&res);
+```
+
+`mhttp_ws_connect()` upgrades a `ws://` or `wss://` connection using all configured TLS, mTLS, SPKI pin, proxy, DNS/Happy Eyeballs, and session cookie settings (the WebSocket connection itself is not returned to the HTTP keep-alive pool). Control frames (`PING`, `PONG`, `CLOSE`) and fragmented data frames are handled per RFC 6455, with automatic `PONG` replies enabled by default (`opt.auto_pong = 1`) and frame/message size capped by `opt.max_frame_size` (16 MiB by default).
+
+Use `mhttp_ws_send_text()`, `mhttp_ws_send_binary()`, `mhttp_ws_ping()`, `mhttp_ws_pong()`, `mhttp_ws_subprotocol()`, `mhttp_ws_is_open()`, and `mhttp_ws_error()` for full-duplex messaging, and always free received payloads with `mhttp_ws_message_free()`. When `mhttp_ws_recv()` returns `MHTTP_ERR_TIMEOUT` before a frame begins, the socket remains open and `mhttp_ws_recv()` can be called again.
+
 ### Keep-alive
 
 By default every request opens its own connection. Create a session and requests to the same server reuse one connection instead, which saves the TCP and TLS handshakes:
@@ -421,7 +461,7 @@ To restrict the server's public key to known SHA-256 SPKI hashes, set `req.pinne
 req.pinned_public_key = "sha256//<base64-primary>;sha256//<base64-backup>";
 ```
 
-The pin is matched against the SHA-256 digest of the peer certificate's SubjectPublicKeyInfo (DER-encoded). If none of the `;`-separated pins match, the handshake fails with `MHTTP_ERR_TLS_PIN`.
+The pin is matched against the SHA-256 digest of the peer certificate's SubjectPublicKeyInfo (DER-encoded). If none of the `;`-separated pins match, the handshake fails with `MHTTP_ERR_TLS`.
 
 ## Thread safety
 
@@ -432,7 +472,7 @@ mHTTP can be used from any number of threads:
 - `mhttp_global_init()` and `mhttp_global_cleanup()` are counted and may be called from several threads. Every successful init needs one cleanup, and the library is shut down by the last one.
 - CA certificates can be replaced while requests are running (`mhttp_set_ca_file()`, `mhttp_set_ca_pem()`, `mhttp_load_system_ca()`, `mhttp_ca_update()`). Requests that are already running keep the bundle they started with.
 
-Not allowed: calling `mhttp_global_cleanup()` (the last one) or `mhttp_session_free()` while a request that uses it is still running, and sharing one request or response between threads. `mhttp_tls_version()`, `mhttp_zlib_version()`, `mhttp_brotli_version()`, `mhttp_zstd_version()` and `mhttp_ca_system_source()` return a string that stays valid until the next call in the same thread. Callbacks (`on_read`, `on_data`, `on_progress`, `is_cancelled`, `on_event`) run in the thread that called `mhttp_perform()` or `mhttp_sse_perform()`.
+Not allowed: calling `mhttp_global_cleanup()` (the last one) or `mhttp_session_free()` while a request that uses it is still running, and sharing one request, response, or `mhttp_ws` connection between threads. `mhttp_tls_version()`, `mhttp_zlib_version()`, `mhttp_brotli_version()`, `mhttp_zstd_version()` and `mhttp_ca_system_source()` return a string that stays valid until the next call in the same thread. Callbacks (`on_read`, `on_data`, `on_progress`, `is_cancelled`, `on_event`) run in the thread that called `mhttp_perform()` or `mhttp_sse_perform()`.
 
 On Linux the library needs pthreads, which CMake links automatically. Mbed TLS is built with its threading support switched on (`src/mbedtls_config/`), using mHTTP's own mutexes, so this works on Windows as well. A project that adds mHTTP with `add_subdirectory` should not set its own `MBEDTLS_USER_CONFIG_FILE` for the bundled Mbed TLS.
 

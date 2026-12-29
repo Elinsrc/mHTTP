@@ -10,6 +10,24 @@
 #define CA_CACHE_PATH "certs/cacert.pem"
 #define CA_MAX_AGE_SEC (30 * 24 * 3600)
 
+static int cli_iprefix(const char *s, const char *prefix)
+{
+    while (*prefix)
+    {
+        unsigned char ca = (unsigned char)*s++;
+        unsigned char cb = (unsigned char)*prefix++;
+
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb)
+            return 0;
+    }
+
+    return 1;
+}
+
 void print_version(void)
 {
     printf("%s\n%s / %s / %s / %s\n", MHTTP_VERSION, mhttp_tls_version(), mhttp_zlib_version(), mhttp_brotli_version(), mhttp_zstd_version());
@@ -41,6 +59,9 @@ void print_usage(void)
         "  -C                   Resume/continue a partially downloaded FILE (requires -o)\n"
         "  --stdout             Never auto-save, always print the body to stdout\n"
         "  --sse                Stream Server-Sent Events (text/event-stream) to stdout\n"
+        "  --ws                 Connect using WebSocket (auto-enabled for ws:// and wss://)\n"
+        "  --ws-protocol LIST   Comma-separated Sec-WebSocket-Protocol subprotocols\n"
+        "  --ws-origin ORIGIN   Origin header value for WebSocket handshake\n"
         "  -L                   Follow HTTP redirects\n"
         "  -k, --insecure       Do not verify TLS certificates (at your own risk)\n"
         "  -i                   Include HTTP response headers in output\n"
@@ -242,6 +263,22 @@ int parse_args(int argc, char **argv, cli_options *opts)
         {
             opts->sse = 1;
         }
+        else if (!strcmp(arg, "--ws"))
+        {
+            opts->ws = 1;
+        }
+        else if (!strcmp(arg, "--ws-protocol"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->ws_protocol = argv[i];
+        }
+        else if (!strcmp(arg, "--ws-origin"))
+        {
+            if (++i >= argc)
+                return -1;
+            opts->ws_origin = argv[i];
+        }
         else if (!strcmp(arg, "--no-decompress"))
         {
             opts->no_decompress = 1;
@@ -283,7 +320,14 @@ int parse_args(int argc, char **argv, cli_options *opts)
     opts->headers[opts->num_headers] = NULL;
     opts->resolves[opts->num_resolves] = NULL;
     opts->forms[opts->num_forms] = NULL;
-    return opts->url ? 0 : -1;
+
+    if (!opts->url)
+        return -1;
+
+    if (cli_iprefix(opts->url, "ws://") || cli_iprefix(opts->url, "wss://"))
+        opts->ws = 1;
+
+    return 0;
 }
 
 void setup_ca(const cli_options *opts)

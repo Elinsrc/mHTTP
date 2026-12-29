@@ -418,7 +418,7 @@ static mhttp_error read_header_fields(mh_conn *c, mh_strbuf *raw, mh_head *h, in
     }
 }
 
-static mhttp_error read_head(mh_conn *c, mhttp_response *res, mh_head *h, int stall_timeout_ms)
+mhttp_error mh_http_read_head(mh_conn *c, mhttp_response *res, mh_head *h, int stall_timeout_ms)
 {
     char line[MH_LINE_MAX];
     mh_strbuf raw = {0};
@@ -978,13 +978,13 @@ static mhttp_error read_body(mh_conn *c, const mhttp_request *req, mhttp_respons
     return e;
 }
 
-static int response_has_body(const char *method, int status)
+int mh_http_response_has_body(const char *method, int status)
 {
     return strcmp(method, "HEAD") != 0 && status != 204 && status != 304 && !(status >= 100 && status < 200);
 }
 
 // Reads and drops a small body so that the connection can be used again
-static int drain_body(mh_conn *c, const mh_head *h, int stall_timeout_ms)
+int mh_http_drain_body(mh_conn *c, const mh_head *h, int stall_timeout_ms)
 {
     mhttp_response *res = c->res;
     char saved_error[sizeof res->error];
@@ -1011,6 +1011,12 @@ static int drain_body(mh_conn *c, const mh_head *h, int stall_timeout_ms)
     memcpy(res->error, saved_error, sizeof saved_error);
     res->code = saved_code;
     return e == MHTTP_OK;
+}
+
+mhttp_error mh_http_read_body_bytes(mh_conn *c, const mhttp_request *req, mhttp_response *res, const mh_head *h, int stall_timeout_ms)
+{
+    mh_message msg = {0};
+    return read_body(c, req, res, h, stall_timeout_ms, want_decode_encoding(req, &msg, h->encoding));
 }
 
 static int is_idempotent(const char *m)
@@ -1094,7 +1100,7 @@ static void make_key(char *key, size_t size, const mh_url *url, const mh_route *
         snprintf(key, size, "%d|%016llx|%016llx|%s|%d|%d|%s", url->https, url->https ? (unsigned long long)tls_identity_hash(req) : 0ULL, rhash, url->hostport, (url->https || proxy_tls) && req->insecure, r->proxy ? (int)r->proxy->scheme : 0, r->proxy ? r->proxy->hostport : "-");
 }
 
-static mhttp_error open_connection(mh_conn *c, const mh_url *url, const mh_route *route, int64_t connect_deadline)
+mhttp_error mh_http_open_conn(mh_conn *c, const mh_url *url, const mh_route *route, int64_t connect_deadline)
 {
     mhttp_error e = mh_conn_connect(c, route->proxy ? route->proxy : url, connect_deadline);
 
@@ -1114,7 +1120,8 @@ static mhttp_error open_connection(mh_conn *c, const mh_url *url, const mh_route
             if (route->proxy->scheme == MH_SCHEME_HTTPS && (e = mh_tls_start_proxy(c, route->proxy)))
                 return e;
 
-            if (url->https && (e = mh_proxy_tunnel(c, url, route->proxy->userinfo)))
+            // Tunnel TLS and WebSocket connections so HTTP proxies never strip Upgrade headers
+            if ((url->https || url->scheme == MH_SCHEME_WS) && (e = mh_proxy_tunnel(c, url, route->proxy->userinfo)))
                 return e;
         }
     }
@@ -1159,7 +1166,7 @@ mhttp_error mh_http_exchange(const mhttp_request *req, const mh_message *msg, co
             if (!c)
                 return mh_fail(res, MHTTP_ERR_NOMEM, "out of memory");
 
-            e = open_connection(c, url, route, connect_deadline);
+            e = mh_http_open_conn(c, url, route, connect_deadline);
         }
 
         if (!e)
@@ -1169,7 +1176,7 @@ mhttp_error mh_http_exchange(const mhttp_request *req, const mh_message *msg, co
         }
 
         if (!e)
-            e = read_head(c, res, &head, stall_timeout_ms);
+            e = mh_http_read_head(c, res, &head, stall_timeout_ms);
 
         /* A kept connection may have been closed by the server in the meantime.
            When that is all that went wrong, the request never got a single
@@ -1205,13 +1212,13 @@ mhttp_error mh_http_exchange(const mhttp_request *req, const mh_message *msg, co
     }
 
     res->status = head.status;
-    had_body = response_has_body(msg->method, head.status);
+    had_body = mh_http_response_has_body(msg->method, head.status);
 
     if (req->follow_redirects && is_redirect(head.status) && head.location[0])
     {
         snprintf(location, MH_LOCATION_MAX, "%s", head.location);
 
-        if (!had_body || drain_body(c, &head, stall_timeout_ms))
+        if (!had_body || mh_http_drain_body(c, &head, stall_timeout_ms))
             keep = can_keep(c, &head, msg, 0);
         goto done;
     }

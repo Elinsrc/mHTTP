@@ -198,7 +198,7 @@ static mhttp_error parse_path(const char *rest, mh_url *u, mhttp_response *res)
     return MHTTP_OK;
 }
 
-static mhttp_error parse_url_common(const char *s, int allow_proxy_schemes, mh_url *u, mhttp_response *res)
+static mhttp_error parse_url_common(const char *s, int allow_proxy_schemes, int allow_ws_schemes, mh_url *u, mhttp_response *res)
 {
     const char *p, *authority_end;
     int default_port, ipv6 = 0;
@@ -206,7 +206,20 @@ static mhttp_error parse_url_common(const char *s, int allow_proxy_schemes, mh_u
 
     memset(u, 0, sizeof *u);
 
-    if (mh_ci_ncmp(s, "https://", 8) == 0)
+    if (allow_ws_schemes && mh_ci_ncmp(s, "wss://", 6) == 0)
+    {
+        u->scheme = MH_SCHEME_WSS;
+        u->https = 1;
+        p = s + 6;
+        default_port = 443;
+    }
+    else if (allow_ws_schemes && mh_ci_ncmp(s, "ws://", 5) == 0)
+    {
+        u->scheme = MH_SCHEME_WS;
+        p = s + 5;
+        default_port = 80;
+    }
+    else if (mh_ci_ncmp(s, "https://", 8) == 0)
     {
         u->scheme = MH_SCHEME_HTTPS;
         u->https = 1;
@@ -254,12 +267,17 @@ static mhttp_error parse_url_common(const char *s, int allow_proxy_schemes, mh_u
 
 mhttp_error mh_url_parse(const char *s, mh_url *u, mhttp_response *res)
 {
-    return parse_url_common(s, 0, u, res);
+    return parse_url_common(s, 0, 0, u, res);
 }
 
 mhttp_error mh_url_parse_proxy(const char *s, mh_url *u, mhttp_response *res)
 {
-    return parse_url_common(s, 1, u, res);
+    return parse_url_common(s, 1, 0, u, res);
+}
+
+mhttp_error mh_url_parse_ws(const char *s, mh_url *u, mhttp_response *res)
+{
+    return parse_url_common(s, 0, 1, u, res);
 }
 
 // RFC 3986 5.2.4: removes "." and ".." segments from the path part of "p" (everything before '?'), keeping the query string intact
@@ -313,9 +331,18 @@ static void remove_dot_segments(char *p)
     memmove(out, tail, tail_len);
 }
 
+static const char *scheme_name(const mh_url *u)
+{
+    if (u->scheme == MH_SCHEME_WSS)
+        return "wss";
+    if (u->scheme == MH_SCHEME_WS)
+        return "ws";
+    return u->https ? "https" : "http";
+}
+
 char *mh_url_resolve(const mh_url *base, const char *loc)
 {
-    const char *scheme = base->https ? "https" : "http";
+    const char *scheme = scheme_name(base);
     size_t loclen = strcspn(loc, "#"); // fragments are never sent
     size_t cap = loclen + strlen(base->path) + strlen(base->hostport) + 16;
     char *out = malloc(cap);
@@ -325,7 +352,7 @@ char *mh_url_resolve(const mh_url *base, const char *loc)
     if (!out)
         return NULL;
 
-    if (mh_ci_ncmp(loc, "http://", 7) == 0 || mh_ci_ncmp(loc, "https://", 8) == 0)
+    if (mh_ci_ncmp(loc, "http://", 7) == 0 || mh_ci_ncmp(loc, "https://", 8) == 0 || mh_ci_ncmp(loc, "ws://", 5) == 0 || mh_ci_ncmp(loc, "wss://", 6) == 0)
     {
         snprintf(out, cap, "%.*s", (int)loclen, loc);
         return out;

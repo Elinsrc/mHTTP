@@ -57,6 +57,9 @@ typedef struct mhttp_session mhttp_session;
 // Streaming multipart/form-data builder, see mhttp_multipart_new()
 typedef struct mhttp_multipart mhttp_multipart;
 
+// WebSocket connection handle (ws:// / wss://), see mhttp_ws_connect()
+typedef struct mhttp_ws mhttp_ws;
+
 typedef size_t (*mhttp_write_fn)(const void *data, size_t len, void *user);
 typedef size_t (*mhttp_read_fn)(void *dst, size_t max_len, void *user);
 typedef int (*mhttp_progress_fn)(int64_t now, int64_t total, void *user);
@@ -196,6 +199,32 @@ typedef struct mhttp_sse_options
     const char *last_event_id; // optional initial Last-Event-ID
 } mhttp_sse_options;
 
+typedef enum mhttp_ws_opcode
+{
+    MHTTP_WS_TEXT = 1,
+    MHTTP_WS_BINARY = 2,
+    MHTTP_WS_CLOSE = 8,
+    MHTTP_WS_PING = 9,
+    MHTTP_WS_PONG = 10
+} mhttp_ws_opcode;
+
+typedef struct mhttp_ws_options
+{
+    const char *subprotocols; // optional comma-separated Sec-WebSocket-Protocol list
+    const char *origin; // optional Origin header value
+    int auto_pong; // 1 = automatically reply to PING with PONG (default 1)
+    size_t max_frame_size; // max message size in bytes (0 = default 16 MiB)
+} mhttp_ws_options;
+
+typedef struct mhttp_ws_message
+{
+    mhttp_ws_opcode opcode;
+    uint8_t *data; // payload (NUL-terminated; freed by mhttp_ws_message_free)
+    size_t len;
+    uint16_t close_code; // for MHTTP_WS_CLOSE: status code or 0 if omitted
+    char close_reason[128]; // for MHTTP_WS_CLOSE: UTF-8 reason string
+} mhttp_ws_message;
+
 mhttp_error mhttp_global_init(void);
 void mhttp_global_cleanup(void);
 
@@ -215,6 +244,24 @@ void mhttp_response_free(mhttp_response *res);
    and optionally reconnects with Last-Event-ID. Do not set req->on_data */
 void mhttp_sse_options_init(mhttp_sse_options *opt, mhttp_sse_fn on_event, void *user);
 mhttp_error mhttp_sse_perform(const mhttp_request *req, const mhttp_sse_options *opt, mhttp_response *res);
+
+/* WebSocket client (ws:// and wss://, RFC 6455). Establish a connection with
+   mhttp_ws_connect(), exchange frames with send/recv, and clean up with
+   mhttp_ws_close() + mhttp_ws_free(). A single mhttp_ws is not thread-safe
+   for concurrent send/recv calls */
+void mhttp_ws_options_init(mhttp_ws_options *opt);
+mhttp_error mhttp_ws_connect(const mhttp_request *req, const mhttp_ws_options *opt, mhttp_ws **ws_out, mhttp_response *res);
+mhttp_error mhttp_ws_send_text(mhttp_ws *ws, const char *text, size_t len);
+mhttp_error mhttp_ws_send_binary(mhttp_ws *ws, const void *data, size_t len);
+mhttp_error mhttp_ws_ping(mhttp_ws *ws, const void *data, size_t len);
+mhttp_error mhttp_ws_pong(mhttp_ws *ws, const void *data, size_t len);
+mhttp_error mhttp_ws_recv(mhttp_ws *ws, mhttp_ws_message *msg, int timeout_ms);
+void mhttp_ws_message_free(mhttp_ws_message *msg);
+mhttp_error mhttp_ws_close(mhttp_ws *ws, uint16_t code, const char *reason);
+void mhttp_ws_free(mhttp_ws *ws);
+const char *mhttp_ws_subprotocol(const mhttp_ws *ws);
+int mhttp_ws_is_open(const mhttp_ws *ws);
+const char *mhttp_ws_error(const mhttp_ws *ws);
 
 /* Keep-alive, DNS cache & cookie jar. Create a session, set it in
    mhttp_request.session and requests to the same server reuse connections.

@@ -113,7 +113,7 @@ void mhttp_global_cleanup(void)
     mh_mutex_unlock(&g_init_lock);
 }
 
-static int is_initialized(void)
+int mh_is_initialized(void)
 {
     int r;
 
@@ -257,7 +257,7 @@ static int header_list_has(const char *const *headers, const char *name)
     return 0;
 }
 
-static mhttp_error validate_request(const mhttp_request *req, mhttp_response *res)
+mhttp_error mh_validate_request(const mhttp_request *req, mhttp_response *res)
 {
     int has_cert, has_key;
     int body_sources = (req->body != NULL) + (req->on_read != NULL) + (req->multipart != NULL);
@@ -1014,11 +1014,11 @@ mhttp_error mhttp_perform(const mhttp_request *req, mhttp_response *res)
     if (!req || !req->url)
         return mh_fail(res, MHTTP_ERR_PARAM, "no url");
 
-    if (!is_initialized())
+    if (!mh_is_initialized())
         return mh_fail(res, MHTTP_ERR_PARAM, "mhttp_global_init() was not called");
 
     {
-        mhttp_error ve = validate_request(req, res);
+        mhttp_error ve = mh_validate_request(req, res);
         if (ve != MHTTP_OK)
             return ve;
     }

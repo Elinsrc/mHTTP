@@ -40,6 +40,9 @@ typedef struct
     int force_stdout;
     int no_decompress;
     int sse;
+    int ws;
+    const char *ws_protocol;
+    const char *ws_origin;
     int retries;
     int retry_delay_ms;
     int timeout_sec;

@@ -4,6 +4,7 @@
 #ifndef MHTTP_HTTP_H
 #define MHTTP_HTTP_H
 
+#include "conn.h"
 #include "mHTTP.h"
 #include "url.h"
 
@@ -53,5 +54,14 @@ typedef struct mh_message
 } mh_message;
 
 mhttp_error mh_http_exchange(const mhttp_request *req, const mh_message *msg, const mh_url *url, const mh_route *route, int64_t connect_deadline, int stall_timeout_ms, mhttp_response *res, char *location);
+
+mhttp_error mh_http_open_conn(mh_conn *c, const mh_url *url, const mh_route *route, int64_t connect_deadline);
+mhttp_error mh_http_read_head(mh_conn *c, mhttp_response *res, mh_head *h, int stall_timeout_ms);
+int mh_http_response_has_body(const char *method, int status);
+int mh_http_drain_body(mh_conn *c, const mh_head *h, int stall_timeout_ms);
+mhttp_error mh_http_read_body_bytes(mh_conn *c, const mhttp_request *req, mhttp_response *res, const mh_head *h, int stall_timeout_ms);
+
+int mh_is_initialized(void);
+mhttp_error mh_validate_request(const mhttp_request *req, mhttp_response *res);
 
 #endif

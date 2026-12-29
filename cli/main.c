@@ -14,6 +14,13 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
 static int str_ieq(const char *a, const char *b)
 {
     while (*a && *b)
@@ -265,6 +272,471 @@ out:
     return rc;
 }
 
+struct ws_line_node
+{
+    char *line;
+    struct ws_line_node *next;
+};
+
+struct ws_stdin_state
+{
+    struct ws_line_node *head;
+    struct ws_line_node *tail;
+    int eof;
+    int cancelled;
+    int refs;
+#ifdef _WIN32
+    CRITICAL_SECTION lock;
+#else
+    pthread_mutex_t lock;
+#endif
+};
+
+static void ws_stdin_lock(struct ws_stdin_state *st)
+{
+#ifdef _WIN32
+    EnterCriticalSection(&st->lock);
+#else
+    pthread_mutex_lock(&st->lock);
+#endif
+}
+
+static void ws_stdin_unlock(struct ws_stdin_state *st)
+{
+#ifdef _WIN32
+    LeaveCriticalSection(&st->lock);
+#else
+    pthread_mutex_unlock(&st->lock);
+#endif
+}
+
+static void ws_stdin_release(struct ws_stdin_state *st)
+{
+    int last;
+
+    ws_stdin_lock(st);
+    st->cancelled = 1;
+    last = (--st->refs == 0);
+    ws_stdin_unlock(st);
+
+    if (last)
+    {
+        struct ws_line_node *n = st->head;
+
+        while (n)
+        {
+            struct ws_line_node *next = n->next;
+            free(n->line);
+            free(n);
+            n = next;
+        }
+#ifdef _WIN32
+        DeleteCriticalSection(&st->lock);
+#else
+        pthread_mutex_destroy(&st->lock);
+#endif
+        free(st);
+    }
+}
+
+static int ws_is_close_cmd(const char *line)
+{
+    if (!line)
+        return 0;
+
+    return strcmp(line, "/quit") == 0
+        || strcmp(line, "/exit") == 0
+        || strcmp(line, "/close") == 0
+        || strncmp(line, "/close ", 7) == 0;
+}
+
+static int ws_stdin_push(struct ws_stdin_state *st, char *line)
+{
+    struct ws_line_node *node = malloc(sizeof *node);
+
+    if (!node)
+    {
+        free(line);
+        return 0;
+    }
+    node->line = line;
+    node->next = NULL;
+
+    ws_stdin_lock(st);
+    if (st->cancelled)
+    {
+        ws_stdin_unlock(st);
+        free(line);
+        free(node);
+        return 0;
+    }
+    if (st->tail)
+        st->tail->next = node;
+    else
+        st->head = node;
+    st->tail = node;
+    ws_stdin_unlock(st);
+    return 1;
+}
+
+static void ws_stdin_peek(struct ws_stdin_state *st, int *has_line, int *next_is_close, int *out_eof)
+{
+    ws_stdin_lock(st);
+    *has_line = (st->head != NULL);
+    *next_is_close = (st->head != NULL) && ws_is_close_cmd(st->head->line);
+    *out_eof = st->eof && !st->head;
+    ws_stdin_unlock(st);
+}
+
+static char *ws_stdin_pop(struct ws_stdin_state *st, int *out_eof)
+{
+    struct ws_line_node *node;
+    char *line = NULL;
+
+    ws_stdin_lock(st);
+    node = st->head;
+    if (node)
+    {
+        st->head = node->next;
+        if (!st->head)
+            st->tail = NULL;
+        line = node->line;
+        free(node);
+    }
+    if (out_eof)
+        *out_eof = st->eof && !st->head;
+    ws_stdin_unlock(st);
+    return line;
+}
+
+static void ws_stdin_set_eof(struct ws_stdin_state *st)
+{
+    ws_stdin_lock(st);
+    st->eof = 1;
+    ws_stdin_unlock(st);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI ws_stdin_thread(LPVOID arg)
+#else
+static void *ws_stdin_thread(void *arg)
+#endif
+{
+    struct ws_stdin_state *st = (struct ws_stdin_state *)arg;
+    char buf[8192];
+
+    while (fgets(buf, sizeof buf, stdin))
+    {
+        size_t len = strlen(buf);
+        char *copy;
+
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+            buf[--len] = '\0';
+
+        copy = malloc(len + 1u);
+        if (!copy)
+            break;
+        memcpy(copy, buf, len + 1u);
+        if (!ws_stdin_push(st, copy))
+            break;
+    }
+
+    ws_stdin_set_eof(st);
+    ws_stdin_release(st);
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static int ws_exec_line(mhttp_ws *ws, const cli_options *opts, const char *line, int *running, int *exit_code)
+{
+    mhttp_error err;
+
+    if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0)
+    {
+        (void)mhttp_ws_close(ws, 1000, "bye");
+        *running = 0;
+    }
+    else if (strcmp(line, "/ping") == 0 || strncmp(line, "/ping ", 6) == 0)
+    {
+        const char *p = (line[5] == ' ') ? (line + 6) : "";
+        err = mhttp_ws_ping(ws, p, strlen(p));
+        if (err != MHTTP_OK)
+        {
+            if (!opts->silent)
+                fprintf(stderr, "Failed: %s\n", mhttp_ws_error(ws));
+            *exit_code = 1;
+            *running = 0;
+        }
+    }
+    else if (strcmp(line, "/close") == 0 || strncmp(line, "/close ", 7) == 0)
+    {
+        uint16_t code = 1000;
+        const char *reason = "";
+
+        if (line[6] == ' ')
+        {
+            char *endp = NULL;
+            long c = strtol(line + 7, &endp, 10);
+
+            if (c > 0 && c <= 4999)
+                code = (uint16_t)c;
+            if (endp && *endp == ' ')
+                reason = endp + 1;
+        }
+        (void)mhttp_ws_close(ws, code, reason);
+        *running = 0;
+    }
+    else if (strncmp(line, "/send ", 6) == 0)
+    {
+        const char *txt = line + 6;
+        err = mhttp_ws_send_text(ws, txt, strlen(txt));
+        if (err != MHTTP_OK)
+        {
+            if (!opts->silent)
+                fprintf(stderr, "Failed: %s\n", mhttp_ws_error(ws));
+            *exit_code = 1;
+            *running = 0;
+        }
+    }
+    else
+    {
+        err = mhttp_ws_send_text(ws, line, strlen(line));
+        if (err != MHTTP_OK)
+        {
+            if (!opts->silent)
+                fprintf(stderr, "Failed: %s\n", mhttp_ws_error(ws));
+            *exit_code = 1;
+            *running = 0;
+        }
+    }
+
+    return *running;
+}
+
+static int run_ws(const cli_options *opts, mhttp_request *req, mhttp_response *res, transfer_ctx *tc)
+{
+    char *rewritten_url = NULL;
+    mhttp_ws_options ws_opt;
+    mhttp_ws *ws = NULL;
+    mhttp_error err;
+    struct ws_stdin_state *st = NULL;
+#ifdef _WIN32
+    HANDLE th = NULL;
+#else
+    pthread_t th;
+#endif
+    int exit_code = 0;
+    int running = 1;
+    int eof_ticks = 0;
+
+    if (str_iprefix(req->url, "http://") || str_iprefix(req->url, "https://"))
+    {
+        int is_tls = str_iprefix(req->url, "https://");
+        const char *rest = strstr(req->url, "://");
+        size_t rlen = strlen(rest);
+
+        rewritten_url = malloc(rlen + 4u);
+        if (!rewritten_url)
+        {
+            fprintf(stderr, "mhttp: out of memory\n");
+            return 1;
+        }
+        snprintf(rewritten_url, rlen + 4u, "%s%s", is_tls ? "wss" : "ws", rest);
+        req->url = rewritten_url;
+        tc->url = req->url;
+    }
+
+    mhttp_ws_options_init(&ws_opt);
+    ws_opt.subprotocols = opts->ws_protocol;
+    ws_opt.origin = opts->ws_origin;
+
+    err = mhttp_ws_connect(req, &ws_opt, &ws, res);
+
+    if (opts->cookie_out && req->session && (err == MHTTP_OK || res->status > 0))
+    {
+        if (mhttp_session_save_cookies(req->session, opts->cookie_out) != MHTTP_OK)
+        {
+            perror(opts->cookie_out);
+            exit_code = 1;
+        }
+    }
+
+    if (tc->verbose && !tc->verbose_printed && res->status > 0)
+        cli_print_verbose_info(tc);
+
+    if (res->headers && opts->show_headers && !tc->headers_printed)
+    {
+        fputs(res->headers, stdout);
+        fflush(stdout);
+        tc->headers_printed = 1;
+    }
+
+    if (err != MHTTP_OK)
+    {
+        if (!opts->silent)
+        {
+            if (tc->use_color)
+                fprintf(stderr, C_RED "\xE2\x9C\x98 Failed:" C_RESET " %s\n", res->error);
+            else
+                fprintf(stderr, "Failed: %s\n", res->error);
+        }
+        free(rewritten_url);
+        return (err == MHTTP_ERR_CANCELLED) ? 130 : 1;
+    }
+
+    if (tc->verbose)
+    {
+        const char *proto = mhttp_ws_subprotocol(ws);
+
+        if (proto)
+            fprintf(stderr, "WebSocket connected (subprotocol: %s)\n", proto);
+        else
+            fprintf(stderr, "WebSocket connected\n");
+    }
+
+    st = calloc(1, sizeof *st);
+    if (!st)
+    {
+        mhttp_ws_free(ws);
+        free(rewritten_url);
+        fprintf(stderr, "mhttp: out of memory\n");
+        return 1;
+    }
+    st->refs = 1;
+#ifdef _WIN32
+    InitializeCriticalSection(&st->lock);
+    st->refs = 2;
+    th = CreateThread(NULL, 0, ws_stdin_thread, st, 0, NULL);
+    if (th)
+        CloseHandle(th);
+    else
+        st->refs = 1;
+#else
+    pthread_mutex_init(&st->lock, NULL);
+    st->refs = 2;
+    if (pthread_create(&th, NULL, ws_stdin_thread, st) == 0)
+        pthread_detach(th);
+    else
+        st->refs = 1;
+#endif
+
+    while (running && mhttp_ws_is_open(ws))
+    {
+        mhttp_ws_message msg;
+        int has_line = 0;
+        int next_is_close = 0;
+        int at_eof = 0;
+        int recv_timeout = 50;
+
+        if (is_cancelled_cb(NULL))
+        {
+            (void)mhttp_ws_close(ws, 1000, "interrupted");
+            exit_code = 130;
+            break;
+        }
+
+        ws_stdin_peek(st, &has_line, &next_is_close, &at_eof);
+        if (has_line && !next_is_close)
+        {
+            char *line = ws_stdin_pop(st, &at_eof);
+
+            eof_ticks = 0;
+            if (line)
+            {
+                ws_exec_line(ws, opts, line, &running, &exit_code);
+                free(line);
+            }
+            if (!running)
+                break;
+
+            ws_stdin_peek(st, &has_line, &next_is_close, &at_eof);
+            if (has_line && !next_is_close)
+                recv_timeout = 1;
+            else if (next_is_close)
+                recv_timeout = 200;
+        }
+        else if (next_is_close)
+        {
+            // Drain any in-flight echo/pong replies before sending the CLOSE frame
+            recv_timeout = 200;
+        }
+
+        err = mhttp_ws_recv(ws, &msg, recv_timeout);
+        if (err == MHTTP_OK)
+        {
+            eof_ticks = 0;
+
+            if (msg.opcode == MHTTP_WS_TEXT)
+            {
+                printf("%.*s\n", (int)msg.len, msg.data ? (const char *)msg.data : "");
+                fflush(stdout);
+            }
+            else if (msg.opcode == MHTTP_WS_BINARY)
+            {
+                printf("[ws binary: %zu bytes]\n", msg.len);
+                fflush(stdout);
+            }
+            else if (msg.opcode == MHTTP_WS_PONG)
+            {
+                printf("[ws pong: %.*s]\n", (int)msg.len, msg.data ? (const char *)msg.data : "");
+                fflush(stdout);
+            }
+            else if (msg.opcode == MHTTP_WS_CLOSE)
+            {
+                if (tc->verbose)
+                    fprintf(stderr, "WebSocket closed (%u %s)\n", msg.close_code, msg.close_reason);
+                running = 0;
+            }
+
+            mhttp_ws_message_free(&msg);
+        }
+        else if (err == MHTTP_ERR_CANCELLED)
+        {
+            (void)mhttp_ws_close(ws, 1000, "interrupted");
+            exit_code = 130;
+            running = 0;
+        }
+        else if (err != MHTTP_ERR_TIMEOUT)
+        {
+            if (!opts->silent)
+            {
+                const char *emsg = mhttp_ws_error(ws);
+                fprintf(stderr, "Failed: %s\n", (emsg && emsg[0]) ? emsg : mhttp_strerror(err));
+            }
+            exit_code = 1;
+            running = 0;
+        }
+        else if (next_is_close)
+        {
+            char *line = ws_stdin_pop(st, &at_eof);
+
+            if (line)
+            {
+                ws_exec_line(ws, opts, line, &running, &exit_code);
+                free(line);
+            }
+        }
+        else if (at_eof)
+        {
+            eof_ticks++;
+            // Wait ~500 ms idle after stdin EOF so echoes/server frames drain cleanly
+            if (eof_ticks >= 10)
+            {
+                (void)mhttp_ws_close(ws, 1000, "EOF");
+                running = 0;
+            }
+        }
+    }
+
+    ws_stdin_release(st);
+    mhttp_ws_free(ws);
+    free(rewritten_url);
+    return exit_code;
+}
+
 static int run(const cli_options *user_opts)
 {
     cli_options local = *user_opts;
@@ -327,8 +799,14 @@ static int run(const cli_options *user_opts)
         return 2;
     }
 
-    // HEAD responses carry no body and uploads/SSE shouldn't accidentally auto-save the server reply
-    if (!is_head && !local.sse && !local.upload_file && !local.num_forms && !local.out_file && !local.auto_save && !local.resume && !local.force_stdout && ISATTY(FILENO(stdout)))
+    if (opts->ws && (opts->sse || is_head || opts->out_file || opts->auto_save || opts->resume || opts->data || opts->upload_file || opts->num_forms > 0))
+    {
+        fprintf(stderr, "mhttp: --ws cannot be combined with --sse, -o, -O, -C, -I, -d, -T, or -F\n");
+        return 2;
+    }
+
+    // HEAD responses carry no body and uploads/SSE/WS shouldn't accidentally auto-save the server reply
+    if (!is_head && !local.sse && !local.ws && !local.upload_file && !local.num_forms && !local.out_file && !local.auto_save && !local.resume && !local.force_stdout && ISATTY(FILENO(stdout)))
     {
         auto_mode = 1;
 
@@ -389,6 +867,20 @@ static int run(const cli_options *user_opts)
                 return 1;
             }
         }
+    }
+
+    if (extra_headers > 0)
+    {
+        combined_headers[extra_headers] = NULL;
+        req.headers = combined_headers;
+    }
+
+    if (opts->ws)
+    {
+        exit_code = run_ws(opts, &req, &res, &tc);
+        free(cookie_header);
+        mhttp_response_free(&res);
+        return exit_code;
     }
 
     if (opts->num_forms > 0)
