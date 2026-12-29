@@ -32,6 +32,23 @@ static int str_ieq(const char *a, const char *b)
     return *a == *b;
 }
 
+static int str_iprefix(const char *s, const char *prefix)
+{
+    while (*prefix)
+    {
+        unsigned char ca = (unsigned char)*s++;
+        unsigned char cb = (unsigned char)*prefix++;
+
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb)
+            return 0;
+    }
+    return 1;
+}
+
 // ftell() returns long, which is only 32 bits on Windows
 static int64_t file_size64(const char *path)
 {
@@ -58,6 +75,183 @@ static size_t read_from_file(void *dst, size_t max_len, void *user)
     return n;
 }
 
+static int parse_form_params(const char *p, const char **filename_out, const char **type_out)
+{
+    *filename_out = NULL;
+    *type_out = NULL;
+
+    while (*p)
+    {
+        if (str_iprefix(p, "filename="))
+        {
+            p += 9;
+            *filename_out = p;
+        }
+        else if (str_iprefix(p, "type="))
+        {
+            p += 5;
+            *type_out = p;
+        }
+        else
+        {
+            return 0;
+        }
+
+        p = strchr(p, ';');
+        if (!p)
+            break;
+        p++;
+    }
+    return 1;
+}
+
+// Extracts a trailing ";type=..." / ";filename=..." block without breaking literal ';' in field text
+static const char *find_form_param_tail(const char *val, const char **filename_out, const char **type_out)
+{
+    for (const char *s = strchr(val, ';'); s; s = strchr(s + 1, ';'))
+    {
+        if (s[1] && parse_form_params(s + 1, filename_out, type_out))
+            return s;
+    }
+
+    *filename_out = NULL;
+    *type_out = NULL;
+    return NULL;
+}
+
+static int add_form_arg(mhttp_multipart *mp, const char *arg)
+{
+    const char *eq = strchr(arg, '=');
+    size_t name_len;
+    char *name;
+    const char *val;
+    const char *tail;
+    const char *filename = NULL;
+    const char *ctype = NULL;
+    char *fname_buf = NULL;
+    char *ctype_buf = NULL;
+    char *path_buf = NULL;
+    mhttp_error err;
+    int rc = 0;
+
+    if (!eq || eq == arg)
+    {
+        fprintf(stderr, "mhttp: invalid -F argument (expected NAME=VALUE or NAME=@FILE): %s\n", arg);
+        return -1;
+    }
+
+    name_len = (size_t)(eq - arg);
+    name = malloc(name_len + 1);
+    if (!name)
+    {
+        fprintf(stderr, "mhttp: out of memory\n");
+        return -1;
+    }
+    memcpy(name, arg, name_len);
+    name[name_len] = 0;
+
+    val = eq + 1;
+
+    if (val[0] == '@')
+    {
+        const char *path_start = val + 1;
+        const char *semi = strchr(path_start, ';');
+        size_t path_len = semi ? (size_t)(semi - path_start) : strlen(path_start);
+
+        if (path_len == 0)
+        {
+            fprintf(stderr, "mhttp: missing file path in -F %s\n", arg);
+            free(name);
+            return -1;
+        }
+
+        if (semi && !parse_form_params(semi + 1, &filename, &ctype))
+        {
+            fprintf(stderr, "mhttp: invalid -F parameter in: %s\n", arg);
+            free(name);
+            return -1;
+        }
+
+        path_buf = malloc(path_len + 1);
+        if (!path_buf)
+        {
+            fprintf(stderr, "mhttp: out of memory\n");
+            free(name);
+            return -1;
+        }
+        memcpy(path_buf, path_start, path_len);
+        path_buf[path_len] = 0;
+    }
+    else
+    {
+        tail = find_form_param_tail(val, &filename, &ctype);
+    }
+
+    if (filename)
+    {
+        size_t flen = strcspn(filename, ";");
+        fname_buf = malloc(flen + 1);
+        if (!fname_buf)
+            rc = -1;
+        else
+        {
+            memcpy(fname_buf, filename, flen);
+            fname_buf[flen] = 0;
+        }
+    }
+
+    if (rc == 0 && ctype)
+    {
+        size_t tlen = strcspn(ctype, ";");
+        ctype_buf = malloc(tlen + 1);
+        if (!ctype_buf)
+            rc = -1;
+        else
+        {
+            memcpy(ctype_buf, ctype, tlen);
+            ctype_buf[tlen] = 0;
+        }
+    }
+
+    if (rc != 0)
+    {
+        fprintf(stderr, "mhttp: out of memory\n");
+        goto out;
+    }
+
+    if (path_buf)
+    {
+        if (strcmp(path_buf, "-") == 0)
+            err = mhttp_multipart_add_stream(mp, name, fname_buf ? fname_buf : "stdin", ctype_buf, read_from_file, stdin, 0);
+        else
+            err = mhttp_multipart_add_file(mp, name, path_buf, fname_buf, ctype_buf);
+    }
+    else if (tail)
+    {
+        err = mhttp_multipart_add_data(mp, name, fname_buf, ctype_buf, val, (size_t)(tail - val));
+    }
+    else
+    {
+        err = mhttp_multipart_add_field(mp, name, val);
+    }
+
+    if (err != MHTTP_OK)
+    {
+        if (err == MHTTP_ERR_IO && path_buf)
+            perror(path_buf);
+        else
+            fprintf(stderr, "mhttp: failed to add form field '%s': %s\n", name, mhttp_strerror(err));
+        rc = -1;
+    }
+
+out:
+    free(path_buf);
+    free(ctype_buf);
+    free(fname_buf);
+    free(name);
+    return rc;
+}
+
 static int run(const cli_options *user_opts)
 {
     cli_options local = *user_opts;
@@ -67,6 +261,7 @@ static int run(const cli_options *user_opts)
     mhttp_error err;
     transfer_ctx tc;
     FILE *upload_f = NULL;
+    mhttp_multipart *mp = NULL;
     const char *combined_headers[MAX_HEADERS + 3];
     int extra_headers = 0;
     char range_value[64];
@@ -105,10 +300,16 @@ static int run(const cli_options *user_opts)
         return 2;
     }
 
+    if (opts->num_forms > 0 && (opts->data || opts->upload_file))
+    {
+        fprintf(stderr, "mhttp: -F cannot be combined with -d or -T\n");
+        return 2;
+    }
+
     is_head = (local.method && str_ieq(local.method, "HEAD"));
 
-    // HEAD responses carry no body and -T uploads shouldn't accidentally auto-save the server reply
-    if (!is_head && !local.upload_file && !local.out_file && !local.auto_save && !local.resume && !local.force_stdout && ISATTY(FILENO(stdout)))
+    // HEAD responses carry no body and uploads shouldn't accidentally auto-save the server reply
+    if (!is_head && !local.upload_file && !local.num_forms && !local.out_file && !local.auto_save && !local.resume && !local.force_stdout && ISATTY(FILENO(stdout)))
     {
         auto_mode = 1;
 
@@ -169,6 +370,28 @@ static int run(const cli_options *user_opts)
                 return 1;
             }
         }
+    }
+
+    if (opts->num_forms > 0)
+    {
+        mp = mhttp_multipart_new();
+        if (!mp)
+        {
+            free(cookie_header);
+            fprintf(stderr, "mhttp: out of memory\n");
+            return 1;
+        }
+
+        for (int i = 0; i < opts->num_forms; i++)
+        {
+            if (add_form_arg(mp, opts->forms[i]) != 0)
+            {
+                mhttp_multipart_free(mp);
+                free(cookie_header);
+                return 1;
+            }
+        }
+        req.multipart = mp;
     }
 
     if (opts->upload_file)
@@ -245,6 +468,7 @@ static int run(const cli_options *user_opts)
             tc.f = fopen(opts->out_file, tc.resume_offset > 0 ? "ab" : "wb");
             if (!tc.f)
             {
+                mhttp_multipart_free(mp);
                 if (upload_f && upload_f != stdin)
                     fclose(upload_f);
                 free(cookie_header);
@@ -301,6 +525,7 @@ static int run(const cli_options *user_opts)
 
     err = mhttp_perform(&req, &res);
 
+    mhttp_multipart_free(mp);
     free(cookie_header);
 
     if (upload_f && upload_f != stdin)

@@ -29,6 +29,8 @@ void print_usage(void)
         "  -I, --head           Fetch HTTP headers only (same as -X HEAD -i)\n"
         "  -H \"N: V\"            Extra HTTP header (can be repeated, max %d)\n"
         "  -d DATA              Request body data (sets default method to POST)\n"
+        "  -F, --form K=V       Multipart form field or K=@FILE[;filename=N;type=T]\n"
+        "                       (can be repeated, max %d; sets default method to POST)\n"
         "  -T FILE              Upload FILE (streamed; \"-\" for stdin, default method PUT)\n"
         "  -b, --cookie ARG     Send cookies from \"NAME=VAL; ...\" string or Netscape file\n"
         "  -c, --cookie-jar FILE  Save received cookies to FILE in Netscape format\n"
@@ -69,7 +71,8 @@ void print_usage(void)
         mhttp_zlib_version(),
         mhttp_brotli_version(),
         mhttp_zstd_version(),
-        MAX_HEADERS);
+        MAX_HEADERS,
+        MAX_FORMS);
 }
 
 int parse_args(int argc, char **argv, cli_options *opts)
@@ -112,6 +115,17 @@ int parse_args(int argc, char **argv, cli_options *opts)
                 return -2;
             }
             opts->headers[opts->num_headers++] = argv[i];
+        }
+        else if (!strcmp(arg, "-F") || !strcmp(arg, "--form"))
+        {
+            if (++i >= argc)
+                return -1;
+            if (opts->num_forms >= MAX_FORMS)
+            {
+                fprintf(stderr, "Error: too many -F options (max %d)\n", MAX_FORMS);
+                return -2;
+            }
+            opts->forms[opts->num_forms++] = argv[i];
         }
         else if (!strcmp(arg, "--resolve"))
         {
@@ -263,6 +277,7 @@ int parse_args(int argc, char **argv, cli_options *opts)
 
     opts->headers[opts->num_headers] = NULL;
     opts->resolves[opts->num_resolves] = NULL;
+    opts->forms[opts->num_forms] = NULL;
     return opts->url ? 0 : -1;
 }
 
@@ -325,8 +340,10 @@ void fill_request(mhttp_request *req, const cli_options *opts)
         req->method = opts->method;
     else if (opts->upload_file)
         req->method = "PUT";
+    else if (opts->data || opts->num_forms > 0)
+        req->method = "POST";
     else
-        req->method = opts->data ? "POST" : "GET";
+        req->method = "GET";
 
     req->headers = opts->num_headers ? opts->headers : NULL;
     req->follow_redirects = opts->follow_redirects;

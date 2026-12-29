@@ -29,7 +29,7 @@ extern "C" {
 
 typedef enum mhttp_error
 {
-   MHTTP_OK = 0,
+    MHTTP_OK = 0,
     MHTTP_ERR_PARAM,
     MHTTP_ERR_URL,
     MHTTP_ERR_NOMEM,
@@ -54,6 +54,9 @@ typedef enum mhttp_error
 // Pool of idle keep-alive connections and optional cookie jar, see mhttp_session_new()
 typedef struct mhttp_session mhttp_session;
 
+// Streaming multipart/form-data builder, see mhttp_multipart_new()
+typedef struct mhttp_multipart mhttp_multipart;
+
 typedef size_t (*mhttp_write_fn)(const void *data, size_t len, void *user);
 typedef size_t (*mhttp_read_fn)(void *dst, size_t max_len, void *user);
 typedef int (*mhttp_progress_fn)(int64_t now, int64_t total, void *user);
@@ -68,12 +71,17 @@ typedef struct mhttp_request
     size_t body_len;
     const char *user_agent;
 
-    /* Streaming request body upload callback (mutually exclusive with body).
+    /* Streaming request body upload callback (mutually exclusive with body and multipart).
        When body_len > 0, sends Content-Length; when body_len == 0, sends
        Transfer-Encoding: chunked until on_read returns 0. Returning
        MHTTP_READ_ABORT (or > max_len) aborts with MHTTP_ERR_READ_CB */
     mhttp_read_fn on_read;
     void *on_read_user;
+
+    /* Multipart form-data builder (mutually exclusive with body and on_read).
+       Defaults method to POST when method == NULL, adds Content-Type with
+       the multipart boundary, and streams parts without loading files into RAM */
+    mhttp_multipart *multipart;
 
     int timeout_ms;
     int connect_timeout_ms;
@@ -197,6 +205,16 @@ int mhttp_session_cookie_count(mhttp_session *session);
 mhttp_error mhttp_session_set_cookie(mhttp_session *session, const char *url, const char *set_cookie);
 mhttp_error mhttp_session_load_cookies(mhttp_session *session, const char *path);
 mhttp_error mhttp_session_save_cookies(mhttp_session *session, const char *path);
+
+/* Multipart/form-data builder. Build parts before mhttp_perform() and free the
+   builder afterwards with mhttp_multipart_free() */
+mhttp_multipart *mhttp_multipart_new(void);
+void mhttp_multipart_free(mhttp_multipart *mp);
+const char *mhttp_multipart_boundary(const mhttp_multipart *mp);
+mhttp_error mhttp_multipart_add_field(mhttp_multipart *mp, const char *name, const char *value);
+mhttp_error mhttp_multipart_add_data(mhttp_multipart *mp, const char *name, const char *filename, const char *content_type, const void *data, size_t len);
+mhttp_error mhttp_multipart_add_file(mhttp_multipart *mp, const char *name, const char *file_path, const char *filename, const char *content_type);
+mhttp_error mhttp_multipart_add_stream(mhttp_multipart *mp, const char *name, const char *filename, const char *content_type, mhttp_read_fn on_read, void *user, size_t len);
 
 int mhttp_response_header(const mhttp_response *res, const char *name, char *out, size_t outsz);
 

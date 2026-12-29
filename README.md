@@ -10,6 +10,7 @@ TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), and response
 - `Content-Length`, chunked and read-until-close response bodies
 - Transparent `gzip`, `deflate`, `br` (Brotli) and `zstd` (Zstandard) decompression
 - Streaming request uploads (fixed `Content-Length` or `Transfer-Encoding: chunked`)
+- Streaming `multipart/form-data` builder for fields, memory buffers, files and custom stream parts
 - Redirects (301, 302, 303, 307, 308) with a configurable limit
 - Automatic retries with `Retry-After` (seconds or HTTP-date) and exponential backoff with jitter
 - Timeout-aware, cancellable async DNS resolution with Happy Eyeballs (RFC 8305) dual-stack racing, session DNS caching and host overrides (`--resolve`)
@@ -59,6 +60,8 @@ Options:
   -d DATA                Request body data (sets default method to POST)
   -T FILE                Upload FILE as the request body (sets default method to PUT;
                          use -T - to read from stdin with chunked transfer)
+  -F, --form K=V         Multipart form field (K=@FILE[;filename=N;type=T], @- for stdin;
+                         sets default method to POST, max 64)
   -b, --cookie ARG       Send cookies from "NAME=VAL; ..." string or Netscape file
   -c, --cookie-jar FILE  Save received cookies to FILE in Netscape format
   -o FILE                Write response body to FILE
@@ -116,6 +119,10 @@ mhttp-cli -H "Content-Type: application/json" -d '{"name":"test"}' https://examp
 # Upload a file (PUT with Content-Length) or stream from stdin (chunked)
 mhttp-cli -H "Content-Type: application/json" -T payload.json https://example.com/upload
 printf 'hello' | mhttp-cli -X POST -T - https://example.com/upload
+
+# Multipart form upload (fields, JSON part with explicit MIME type, file, and stdin stream)
+mhttp-cli -F "user=alice" -F 'meta={"id":1};type=application/json' -F "doc=@note.txt" https://example.com/upload
+printf 'hello' | mhttp-cli -F "blob=@-;type=text/plain" https://example.com/upload
 
 # Store cookies across redirects and reuse them in the next call
 mhttp-cli -L -c cookies.txt "https://httpbin.org/cookies/set?session=xyz"
@@ -237,6 +244,24 @@ req.body_len = file_size; // > 0 sends Content-Length; 0 sends Transfer-Encoding
 ```
 
 `on_read` cannot be combined with `req.body`. Returning `MHTTP_READ_ABORT` aborts the request with `MHTTP_ERR_READ_CB`. If `req.body_len > 0`, `on_read` must supply at least `req.body_len` bytes before returning `0`; if `req.body_len == 0`, mHTTP sends the stream using `Transfer-Encoding: chunked` until `on_read` returns `0`.
+
+### Multipart form uploads
+
+```c
+mhttp_multipart *mp = mhttp_multipart_new();
+mhttp_multipart_add_field(mp, "user", "alice");
+mhttp_multipart_add_data(mp, "meta", NULL, "application/json", "{\"id\":1}", 8);
+mhttp_multipart_add_file(mp, "doc", "note.txt", NULL, NULL);
+
+mhttp_request_init(&req, "https://example.com/upload");
+req.multipart = mp; // defaults method to POST and sets Content-Type with boundary
+mhttp_perform(&req, &res);
+
+mhttp_response_free(&res);
+mhttp_multipart_free(mp);
+```
+
+File parts are streamed directly from disk without loading the file into memory. `Content-Length` is calculated automatically when all parts have known sizes; adding a part via `mhttp_multipart_add_stream()` with `len == 0` switches the upload to `Transfer-Encoding: chunked`. `req.multipart` cannot be combined with `req.body` or `req.on_read`.
 
 ### Keep-alive
 

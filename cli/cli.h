@@ -8,6 +8,7 @@
 
 #define MAX_HEADERS 32
 #define MAX_RESOLVES 32
+#define MAX_FORMS 64
 
 typedef struct
 {
@@ -27,6 +28,8 @@ typedef struct
     int num_headers;
     const char *resolves[MAX_RESOLVES + 1];
     int num_resolves;
+    const char *forms[MAX_FORMS + 1];
+    int num_forms;
     int insecure;
     int follow_redirects;
     int show_headers;

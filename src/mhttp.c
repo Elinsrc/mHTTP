@@ -5,6 +5,7 @@
 #include "ca.h"
 #include "conn.h"
 #include "http.h"
+#include "multipart.h"
 #include "platform.h"
 #include "pool.h"
 #include "proxy.h"
@@ -244,15 +245,28 @@ static int valid_pinned_keys(const char *pins)
     return count > 0;
 }
 
+static int header_list_has(const char *const *headers, const char *name)
+{
+    if (!headers)
+        return 0;
+
+    for (size_t i = 0; headers[i]; i++)
+        if (mh_header_value(headers[i], name))
+            return 1;
+
+    return 0;
+}
+
 static mhttp_error validate_request(const mhttp_request *req, mhttp_response *res)
 {
     int has_cert, has_key;
+    int body_sources = (req->body != NULL) + (req->on_read != NULL) + (req->multipart != NULL);
 
     if (req->method && !valid_method(req->method))
         return mh_fail(res, MHTTP_ERR_PARAM, "invalid HTTP method");
 
-    if (req->body && req->on_read)
-        return mh_fail(res, MHTTP_ERR_PARAM, "cannot set both body and on_read");
+    if (body_sources > 1)
+        return mh_fail(res, MHTTP_ERR_PARAM, "cannot combine body, on_read and multipart");
 
     if (req->client_cert_path && req->client_cert_pem)
         return mh_fail(res, MHTTP_ERR_PARAM, "cannot set both client_cert_path and client_cert_pem");
@@ -281,6 +295,9 @@ static mhttp_error validate_request(const mhttp_request *req, mhttp_response *re
 
         if (req->on_read && req->body_len == 0 && mh_header_value(req->headers[i], "Content-Length"))
             return mh_fail(res, MHTTP_ERR_PARAM, "set body_len instead of Content-Length when using on_read");
+
+        if (req->multipart && mh_header_value(req->headers[i], "Content-Length"))
+            return mh_fail(res, MHTTP_ERR_PARAM, "Content-Length is managed automatically for multipart");
     }
 
     return MHTTP_OK;
@@ -309,6 +326,27 @@ static const char **strip_sensitive_headers(const char *const *headers)
             out[k++] = headers[i];
 
     out[k] = NULL;
+    return out;
+}
+
+static const char **append_header_line(const char *const *headers, const char *extra)
+{
+    size_t n = 0;
+    const char **out;
+
+    if (headers)
+        while (headers[n])
+            n++;
+
+    out = malloc((n + 2) * sizeof *out);
+    if (!out)
+        return NULL;
+
+    for (size_t i = 0; i < n; i++)
+        out[i] = headers[i];
+
+    out[n] = extra;
+    out[n + 1] = NULL;
     return out;
 }
 
@@ -628,11 +666,13 @@ static int guarded_on_progress(int64_t now, int64_t total, void *user)
     if (ctx->retries_left > 0 && is_retryable_status(ctx->res->status))
         return mh_is_cancelled(ctx->orig_req);
 
-return ctx->orig_progress(now, total, ctx->orig_progress_user);
+    return ctx->orig_progress(now, total, ctx->orig_progress_user);
 }
 
 static int should_retry(const mhttp_request *req, mhttp_error e, const mhttp_response *res, const retry_guard_ctx *guard)
 {
+    const char *eff_method = req->method ? req->method : (req->multipart ? "POST" : "GET");
+
     if (guard->retries_left <= 0 || guard->read_called || guard->data_forwarded)
         return 0;
 
@@ -644,15 +684,20 @@ static int should_retry(const mhttp_request *req, mhttp_error e, const mhttp_res
         return 1;
 
     if (e == MHTTP_ERR_TIMEOUT || e == MHTTP_ERR_SEND || e == MHTTP_ERR_RECV || e == MHTTP_ERR_IO)
-        return is_idempotent_method(req->method);
+        return is_idempotent_method(eff_method);
 
     return 0;
 }
 
-static mhttp_error perform_once(const mhttp_request *req, const char *start_url, int64_t total_deadline, mhttp_response *res)
+static mhttp_error perform_once(const mhttp_request *req, const char *start_url, int64_t total_deadline, mhttp_response *res, int *stream_started)
 {
     mhttp_error e = MHTTP_OK;
     mh_message msg;
+    mh_mp_reader mp_reader;
+    char mp_ct[128] = "";
+    const char **mp_headers = NULL;
+    const char *const *base_headers = req->headers;
+    int mp_active = 0;
     char location[MH_LOCATION_MAX];
     char first_origin[320] = "";
     char first_userinfo[sizeof(((mh_url *)0)->userinfo)] = "";
@@ -664,13 +709,37 @@ static mhttp_error perform_once(const mhttp_request *req, const char *start_url,
     int max_redirects;
 
     memset(res, 0, sizeof *res);
+    memset(&mp_reader, 0, sizeof mp_reader);
 
-    msg.method = req->method ? req->method : "GET";
+    msg.method = req->method ? req->method : (req->multipart ? "POST" : "GET");
     msg.headers = req->headers;
     msg.body = req->body;
     msg.body_len = req->body_len;
     msg.on_read = req->on_read;
     msg.on_read_user = req->on_read_user;
+
+    if (req->multipart)
+    {
+        size_t mp_len = 0;
+
+        mp_active = 1;
+        mh_mp_reader_init(&mp_reader, req->multipart, stream_started);
+        msg.on_read = mh_mp_reader_read;
+        msg.on_read_user = &mp_reader;
+        msg.body = NULL;
+        msg.body_len = mh_multipart_total_size(req->multipart, &mp_len) ? mp_len : 0;
+
+        if (!header_list_has(req->headers, "Content-Type"))
+        {
+            snprintf(mp_ct, sizeof mp_ct, "Content-Type: multipart/form-data; boundary=%s", mhttp_multipart_boundary(req->multipart));
+            mp_headers = append_header_line(req->headers, mp_ct);
+            if (!mp_headers)
+                return mh_fail(res, MHTTP_ERR_NOMEM, "out of memory");
+
+            base_headers = mp_headers;
+            msg.headers = mp_headers;
+        }
+    }
 
     connect_timeout_ms = req->connect_timeout_ms > 0 ? req->connect_timeout_ms : (req->timeout_ms > 0 ? req->timeout_ms : DEFAULT_TIMEOUT_MS);
 
@@ -680,7 +749,10 @@ static mhttp_error perform_once(const mhttp_request *req, const char *start_url,
 
     url = mh_strdup(start_url);
     if (!url)
+    {
+        free(mp_headers);
         return mh_fail(res, MHTTP_ERR_NOMEM, "out of memory");
+    }
 
     for (int hop = 0;; hop++)
     {
@@ -714,9 +786,9 @@ static mhttp_error perform_once(const mhttp_request *req, const char *start_url,
         else if (!crossed_origin && strcmp(first_origin, origin) != 0)
         {
             crossed_origin = 1;
-            if (req->headers)
+            if (base_headers)
             {
-                safe_headers = strip_sensitive_headers(req->headers);
+                safe_headers = strip_sensitive_headers(base_headers);
                 if (!safe_headers)
                 {
                     mh_url_free(&u);
@@ -807,9 +879,30 @@ static mhttp_error perform_once(const mhttp_request *req, const char *start_url,
             msg.body_len = 0;
             msg.on_read = NULL;
             msg.on_read_user = NULL;
+
+            // Drop injected multipart Content-Type when switching to GET
+            if (mp_headers)
+            {
+                base_headers = req->headers;
+                if (!crossed_origin)
+                {
+                    msg.headers = req->headers;
+                }
+                else
+                {
+                    free(safe_headers);
+                    safe_headers = req->headers ? strip_sensitive_headers(req->headers) : NULL;
+                    msg.headers = safe_headers;
+                }
+            }
         }
     }
+
+    if (mp_active)
+        mh_mp_reader_cleanup(&mp_reader);
+
     free(url);
+    free(mp_headers);
     free(safe_headers);
 
     if (e)
@@ -829,7 +922,7 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
 
     if (max_retries == 0)
     {
-        e = perform_once(req, start_url, total_deadline, res);
+        e = perform_once(req, start_url, total_deadline, res, NULL);
         return e ? e : finalize(res);
     }
 
@@ -866,7 +959,7 @@ static mhttp_error perform_url(const mhttp_request *req, const char *start_url, 
             attempt_req.on_progress_user = &guard;
         }
 
-        e = perform_once(&attempt_req, start_url, total_deadline, res);
+        e = perform_once(&attempt_req, start_url, total_deadline, res, &guard.read_called);
 
         if (!should_retry(req, e, res, &guard))
             return e ? e : finalize(res);
