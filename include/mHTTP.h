@@ -174,6 +174,28 @@ typedef struct mhttp_response
     char *effective_url;
 } mhttp_response;
 
+typedef struct mhttp_sse_event
+{
+    const char *event; // event type ("message" when omitted)
+    const char *data; // NUL-terminated event payload
+    size_t data_len;
+    const char *id; // last event ID, or NULL if never set
+    int retry_ms; // server-suggested retry delay in ms, or -1
+} mhttp_sse_event;
+
+// Return 0 to continue, > 0 to stop cleanly (MHTTP_OK), < 0 to abort (MHTTP_ERR_CANCELLED)
+typedef int (*mhttp_sse_fn)(const mhttp_sse_event *event, void *user);
+
+typedef struct mhttp_sse_options
+{
+    mhttp_sse_fn on_event;
+    void *user;
+    int reconnect; // 1 = reconnect on stream end or transient error with Last-Event-ID
+    int max_reconnects; // 0 = default (5) when reconnect != 0, < 0 = unlimited
+    int retry_ms; // initial reconnect delay in ms (0 = default 3000 ms)
+    const char *last_event_id; // optional initial Last-Event-ID
+} mhttp_sse_options;
+
 mhttp_error mhttp_global_init(void);
 void mhttp_global_cleanup(void);
 
@@ -188,6 +210,11 @@ mhttp_error mhttp_perform(const mhttp_request *req, mhttp_response *res);
 mhttp_error mhttp_get(const char *url, int timeout_ms, mhttp_response *res);
 mhttp_error mhttp_post(const char *url, const char *content_type, const void *body, size_t len, int timeout_ms, mhttp_response *res);
 void mhttp_response_free(mhttp_response *res);
+
+/* Server-Sent Events (text/event-stream). Parses events incrementally via on_data
+   and optionally reconnects with Last-Event-ID. Do not set req->on_data */
+void mhttp_sse_options_init(mhttp_sse_options *opt, mhttp_sse_fn on_event, void *user);
+mhttp_error mhttp_sse_perform(const mhttp_request *req, const mhttp_sse_options *opt, mhttp_response *res);
 
 /* Keep-alive, DNS cache & cookie jar. Create a session, set it in
    mhttp_request.session and requests to the same server reuse connections.

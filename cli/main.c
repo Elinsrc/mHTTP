@@ -75,6 +75,19 @@ static size_t read_from_file(void *dst, size_t max_len, void *user)
     return n;
 }
 
+static int on_sse_event(const mhttp_sse_event *ev, void *user)
+{
+    (void)user;
+
+    if (ev->event && strcmp(ev->event, "message") != 0)
+        printf("[%s] %.*s\n", ev->event, (int)ev->data_len, ev->data);
+    else
+        printf("%.*s\n", (int)ev->data_len, ev->data);
+
+    fflush(stdout);
+    return 0;
+}
+
 static int parse_form_params(const char *p, const char **filename_out, const char **type_out)
 {
     *filename_out = NULL;
@@ -125,7 +138,7 @@ static int add_form_arg(mhttp_multipart *mp, const char *arg)
     size_t name_len;
     char *name;
     const char *val;
-    const char *tail;
+    const char *tail = NULL;
     const char *filename = NULL;
     const char *ctype = NULL;
     char *fname_buf = NULL;
@@ -308,8 +321,14 @@ static int run(const cli_options *user_opts)
 
     is_head = (local.method && str_ieq(local.method, "HEAD"));
 
-    // HEAD responses carry no body and uploads shouldn't accidentally auto-save the server reply
-    if (!is_head && !local.upload_file && !local.num_forms && !local.out_file && !local.auto_save && !local.resume && !local.force_stdout && ISATTY(FILENO(stdout)))
+    if (opts->sse && (is_head || opts->out_file || opts->auto_save || opts->resume))
+    {
+        fprintf(stderr, "mhttp: --sse cannot be combined with -o, -O, -C, or -I\n");
+        return 2;
+    }
+
+    // HEAD responses carry no body and uploads/SSE shouldn't accidentally auto-save the server reply
+    if (!is_head && !local.sse && !local.upload_file && !local.num_forms && !local.out_file && !local.auto_save && !local.resume && !local.force_stdout && ISATTY(FILENO(stdout)))
     {
         auto_mode = 1;
 
@@ -523,7 +542,21 @@ static int run(const cli_options *user_opts)
         req.headers = combined_headers;
     }
 
-    err = mhttp_perform(&req, &res);
+    if (opts->sse)
+    {
+        mhttp_sse_options sse_opt;
+
+        mhttp_sse_options_init(&sse_opt, on_sse_event, NULL);
+        sse_opt.reconnect = (opts->retries > 0);
+        sse_opt.max_reconnects = opts->retries;
+        sse_opt.retry_ms = opts->retry_delay_ms;
+
+        err = mhttp_sse_perform(&req, &sse_opt, &res);
+    }
+    else
+    {
+        err = mhttp_perform(&req, &res);
+    }
 
     mhttp_multipart_free(mp);
     free(cookie_header);
@@ -568,10 +601,10 @@ static int run(const cli_options *user_opts)
         tc.headers_printed = 1;
     }
 
-    if (!save_to_file && res.body)
+    if (!save_to_file && !opts->sse && res.body)
         fwrite(res.body, 1, res.body_len, stdout);
 
-    if (tc.headers_printed || (!save_to_file && res.body))
+    if (tc.headers_printed || (!save_to_file && !opts->sse && res.body))
         fflush(stdout);
 
     if (err == MHTTP_ERR_CANCELLED)

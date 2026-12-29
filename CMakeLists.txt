@@ -53,6 +53,7 @@ add_library(mhttp
     src/ca.c
     src/cookie.c
     src/multipart.c
+    src/sse.c
     src/http.c
     src/threading.c
     src/pool.c

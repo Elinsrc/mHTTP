@@ -40,6 +40,7 @@ void print_usage(void)
         "                       combined with -o or -C\n"
         "  -C                   Resume/continue a partially downloaded FILE (requires -o)\n"
         "  --stdout             Never auto-save, always print the body to stdout\n"
+        "  --sse                Stream Server-Sent Events (text/event-stream) to stdout\n"
         "  -L                   Follow HTTP redirects\n"
         "  -k, --insecure       Do not verify TLS certificates (at your own risk)\n"
         "  -i                   Include HTTP response headers in output\n"
@@ -237,6 +238,10 @@ int parse_args(int argc, char **argv, cli_options *opts)
         {
             opts->force_stdout = 1;
         }
+        else if (!strcmp(arg, "--sse"))
+        {
+            opts->sse = 1;
+        }
         else if (!strcmp(arg, "--no-decompress"))
         {
             opts->no_decompress = 1;
@@ -361,6 +366,6 @@ const char *basename_of(const char *path)
 {
     const char *slash1 = strrchr(path, '/');
     const char *slash2 = strrchr(path, '\\');
-    const char *slash = slash1 > slash2 ? slash1 : slash2;
+    const char *slash = (!slash1 || (slash2 && slash2 > slash1)) ? slash2 : slash1;
     return slash ? slash + 1 : path;
 }

@@ -39,6 +39,7 @@ typedef struct
     int auto_save;
     int force_stdout;
     int no_decompress;
+    int sse;
     int retries;
     int retry_delay_ms;
     int timeout_sec;

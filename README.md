@@ -11,6 +11,7 @@ TLS is provided by [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), and response
 - Transparent `gzip`, `deflate`, `br` (Brotli) and `zstd` (Zstandard) decompression
 - Streaming request uploads (fixed `Content-Length` or `Transfer-Encoding: chunked`)
 - Streaming `multipart/form-data` builder for fields, memory buffers, files and custom stream parts
+- Server-Sent Events (SSE) `text/event-stream` parser with `Last-Event-ID` and automatic reconnect
 - Redirects (301, 302, 303, 307, 308) with a configurable limit
 - Automatic retries with `Retry-After` (seconds or HTTP-date) and exponential backoff with jitter
 - Timeout-aware, cancellable async DNS resolution with Happy Eyeballs (RFC 8305) dual-stack racing, session DNS caching and host overrides (`--resolve`)
@@ -70,6 +71,7 @@ Options:
                          combined with -o or -C
   -C                     Resume/continue a partially downloaded FILE (requires -o)
   --stdout               Never auto-save, always print the body to stdout
+  --sse                  Stream Server-Sent Events (text/event-stream) to stdout
   -L                     Follow HTTP redirects
   -k, --insecure         Do not verify TLS certificates (at your own risk)
   -i                     Include HTTP response headers in output
@@ -123,6 +125,9 @@ printf 'hello' | mhttp-cli -X POST -T - https://example.com/upload
 # Multipart form upload (fields, JSON part with explicit MIME type, file, and stdin stream)
 mhttp-cli -F "user=alice" -F 'meta={"id":1};type=application/json' -F "doc=@note.txt" https://example.com/upload
 printf 'hello' | mhttp-cli -F "blob=@-;type=text/plain" https://example.com/upload
+
+# Stream Server-Sent Events (with automatic reconnect using --retry)
+mhttp-cli --sse --retry 3 https://example.com/events
 
 # Store cookies across redirects and reuse them in the next call
 mhttp-cli -L -c cookies.txt "https://httpbin.org/cookies/set?session=xyz"
@@ -262,6 +267,28 @@ mhttp_multipart_free(mp);
 ```
 
 File parts are streamed directly from disk without loading the file into memory. `Content-Length` is calculated automatically when all parts have known sizes; adding a part via `mhttp_multipart_add_stream()` with `len == 0` switches the upload to `Transfer-Encoding: chunked`. `req.multipart` cannot be combined with `req.body` or `req.on_read`.
+
+### Server-Sent Events (SSE)
+
+```c
+static int on_event(const mhttp_sse_event *ev, void *user)
+{
+    (void)user;
+    printf("[%s] %.*s\n", ev->event, (int)ev->data_len, ev->data);
+    return 0; // > 0 stops cleanly (MHTTP_OK), < 0 aborts (MHTTP_ERR_CANCELLED)
+}
+
+mhttp_sse_options sse;
+mhttp_sse_options_init(&sse, on_event, NULL);
+sse.reconnect = 1;
+sse.max_reconnects = 5;
+
+mhttp_request_init(&req, "https://example.com/events");
+mhttp_sse_perform(&req, &sse, &res);
+mhttp_response_free(&res);
+```
+
+`mhttp_sse_perform()` sends `Accept: text/event-stream` and `Cache-Control: no-cache` if not already set in `req.headers`, parses events incrementally (`event:`, multi-line `data:`, `id:`, `retry:`, comments), and when `reconnect` is enabled retries transient failures or closed streams (excluding `204 No Content`) with the latest `Last-Event-ID`. Do not set `req.on_data`.
 
 ### Keep-alive
 
@@ -405,7 +432,7 @@ mHTTP can be used from any number of threads:
 - `mhttp_global_init()` and `mhttp_global_cleanup()` are counted and may be called from several threads. Every successful init needs one cleanup, and the library is shut down by the last one.
 - CA certificates can be replaced while requests are running (`mhttp_set_ca_file()`, `mhttp_set_ca_pem()`, `mhttp_load_system_ca()`, `mhttp_ca_update()`). Requests that are already running keep the bundle they started with.
 
-Not allowed: calling `mhttp_global_cleanup()` (the last one) or `mhttp_session_free()` while a request that uses it is still running, and sharing one request or response between threads. `mhttp_tls_version()`, `mhttp_zlib_version()`, `mhttp_brotli_version()`, `mhttp_zstd_version()` and `mhttp_ca_system_source()` return a string that stays valid until the next call in the same thread. Callbacks (`on_read`, `on_data`, `on_progress`, `is_cancelled`) run in the thread that called `mhttp_perform()`.
+Not allowed: calling `mhttp_global_cleanup()` (the last one) or `mhttp_session_free()` while a request that uses it is still running, and sharing one request or response between threads. `mhttp_tls_version()`, `mhttp_zlib_version()`, `mhttp_brotli_version()`, `mhttp_zstd_version()` and `mhttp_ca_system_source()` return a string that stays valid until the next call in the same thread. Callbacks (`on_read`, `on_data`, `on_progress`, `is_cancelled`, `on_event`) run in the thread that called `mhttp_perform()` or `mhttp_sse_perform()`.
 
 On Linux the library needs pthreads, which CMake links automatically. Mbed TLS is built with its threading support switched on (`src/mbedtls_config/`), using mHTTP's own mutexes, so this works on Windows as well. A project that adds mHTTP with `add_subdirectory` should not set its own `MBEDTLS_USER_CONFIG_FILE` for the bundled Mbed TLS.
 
